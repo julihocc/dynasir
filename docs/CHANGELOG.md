@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `scripts/test_notebooks.py` finds every notebook under `examples/` instead of using a fixed list. The old list named notebooks that had been renamed, so it ran only 01 to 04 and skipped the rest silently. It now runs each notebook on a kernel of the interpreter that runs the script, inside a temporary copy of `examples/` so outputs do not change the repository, shows the end of each error, and reports a notebook as skipped only when Prophet or pmdarima is missing.
 - In incidence mode the column `I` stays the period's new cases. The infectious stock used by the rates and the simulation is `I_active`: equal to `I` for a one-period cohort, and the cases of the last recovery-lag periods otherwise. Simulated `results["I"]` remains period incidence, `results["I_active"]` is the simulated stock, and simulated `C` grows by the period's new cases. The stock is computed as in cumulative mode, so `C = I_active + R + D` holds in every row, and cumulative-mode `results["I"]` is the active stock again (#178).
 - Quarterly data is detected as quarterly (`QE`), with a recovery lag of 14/91 and a four-lag default. It was labelled annual because a quarter is about 91 days (#186). A quarter-start index stays on its quarter-start dates instead of being moved onto quarter-end.
 - A missing period in incidence data is left undefined and reported, instead of being filled with the previous period's cases. Cumulative series still carry the last value forward (#187).
