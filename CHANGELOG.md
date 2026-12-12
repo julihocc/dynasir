@@ -2,6 +2,11 @@
 
 Agent work and repository housekeeping, by date. Library changes for releases are in `docs/CHANGELOG.md`.
 
+## 2026-12-12
+
+- Backported the manuscript's constrained forecaster (`ConstrainedSIRDModel`: stick-breaking removal rates with `beta + gamma < 1`, guarded Stage 1 and recursion, VAR Monte Carlo paths) and conformal interval tools (`dynasir.analysis.intervals`) from `julihocc/dynasir-companion-code`, with 33 tests and the user guide page `docs/user-guide/constrained-forecasting.md` (paper issue julihocc/dynasir-paper#17, part 1).
+- Verified bit-for-bit parity with the companion code on the manuscript's datasets (see `MEMORY.md`).
+
 ## 2026-12-04
 
 - Fixed the two broken measles example notebooks so they run from `examples/` and from the repository root: `scenario_analysis_measles.ipynb` (invalid escapes in notebook JSON) and `validation_usa_measles.ipynb` (root-relative data path, non-numeric columns passed to `DataContainer`, wrong `visualize_results` call).

@@ -1,0 +1,118 @@
+"""Guarded forward recursion of the discrete SIRD model.
+
+For ``t = 0, ..., H - 1`` the recursion is
+
+    new infections  n(t) = alpha(t) S(t) I(t) / M(t)
+    S(t + 1) = S(t) - n(t)
+    I(t + 1) = I(t) + n(t) - beta(t) I(t) - gamma(t) I(t)
+    R(t + 1) = R(t) + beta(t) I(t)
+    D(t + 1) = D(t) + gamma(t) I(t)
+
+where the mixing denominator ``M(t)`` is the active pool ``S(t) + I(t)``
+(default) or the total population ``N``. The guards keep every compartment
+non-negative and conserve ``S + I + R + D``: negative rates are set to zero,
+removal rates whose sum exceeds 1 are rescaled to sum to 1, new infections
+are capped at ``S(t)``, and removals are capped at ``I(t)``.
+"""
+
+from __future__ import annotations
+
+from typing import Tuple
+
+import numpy as np
+
+MIXING_MODES = ("active_pool", "total_pop")
+
+
+def simulate_sird_guarded(
+    s0: float,
+    i0: float,
+    r0: float,
+    d0: float,
+    n0: float,
+    alpha_seq: np.ndarray,
+    beta_seq: np.ndarray,
+    gamma_seq: np.ndarray,
+    mixing_mode: str = "active_pool",
+    guard_nonneg: bool = True,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Integrate the discrete SIRD recursion from one state over ``H`` steps.
+
+    Input: the state ``(S, I, R, D)`` at the origin, the population ``N``
+    (used only when ``mixing_mode="total_pop"``), and rate sequences of
+    length ``H``. Output: arrays ``S, I, R, D`` of length ``H`` for steps
+    ``1, ..., H`` (the origin state is not included). With
+    ``guard_nonneg=False`` the unguarded recursion of DynaSIR 1.0.0 is used.
+    """
+    if mixing_mode not in MIXING_MODES:
+        raise ValueError(
+            f"Unsupported mixing_mode: {mixing_mode}. Use one of {MIXING_MODES}."
+        )
+
+    steps = len(alpha_seq)
+    S = np.zeros(steps + 1, dtype=float)
+    I = np.zeros(steps + 1, dtype=float)  # noqa: E741 (compartment name)
+    R = np.zeros(steps + 1, dtype=float)
+    D = np.zeros(steps + 1, dtype=float)
+    S[0], I[0], R[0], D[0] = float(s0), float(i0), float(r0), float(d0)
+
+    for t in range(steps):
+        s, i, r, d = S[t], I[t], R[t], D[t]
+        a = float(alpha_seq[t])
+        b = float(beta_seq[t])
+        g = float(gamma_seq[t])
+
+        if guard_nonneg:
+            a = max(0.0, a)
+            b = max(0.0, b)
+            g = max(0.0, g)
+            if b + g > 1.0:
+                scale = 1.0 / (b + g)
+                b *= scale
+                g *= scale
+            if i <= 0.0:
+                new_inf = 0.0
+                rem_r = 0.0
+                rem_d = 0.0
+            else:
+                denom = float(n0) if mixing_mode == "total_pop" else (s + i)
+                if s > 0.0 and denom > 0.0:
+                    raw_inf = a * s * i / denom
+                    new_inf = float(np.clip(raw_inf, 0.0, max(s, 0.0)))
+                else:
+                    new_inf = 0.0
+                rem_r = b * i
+                rem_d = g * i
+                rem_sum = rem_r + rem_d
+                if rem_sum > i:
+                    f = i / rem_sum
+                    rem_r *= f
+                    rem_d *= f
+            S[t + 1] = max(0.0, s - new_inf)
+            i_next = (i - rem_r - rem_d) + new_inf
+            if i_next < 0.0:
+                i_next = 0.0
+            I[t + 1] = i_next
+            R[t + 1] = r + rem_r
+            D[t + 1] = d + rem_d
+        else:
+            denom = float(n0) if mixing_mode == "total_pop" else (s + i)
+            new_inf = (a * s * i / denom) if denom != 0.0 else 0.0
+            rem_r = b * i
+            rem_d = g * i
+            S[t + 1] = s - new_inf
+            I[t + 1] = i + new_inf - rem_r - rem_d
+            R[t + 1] = r + rem_r
+            D[t + 1] = d + rem_d
+
+    return S[1:], I[1:], R[1:], D[1:]
+
+
+def backward_increments(series: np.ndarray, anchor: float) -> np.ndarray:
+    """Period increments of a cumulative path that starts after ``anchor``.
+
+    Input: a cumulative path ``x(1), ..., x(H)`` and its value ``x(0)`` at
+    the origin. Output: ``x(h) - x(h - 1)`` for ``h = 1, ..., H``.
+    """
+    arr = np.asarray(series, dtype=float)
+    return np.diff(np.concatenate([[float(anchor)], arr]))

@@ -1,0 +1,180 @@
+"""Conformal calibration and proper scoring of predictive intervals.
+
+Notation: ``y`` is an observed incident count, ``a`` is the miscoverage
+level of a central ``1 - a`` interval (``a`` is not the infection rate
+``alpha(t)``), and ``J`` is the number of interval levels in the weighted
+interval score.
+
+Calibration works on the ``log(1 + y)`` scale. For a forecast issued at an
+origin ``t_k`` with horizon ``h``, the calibration set must contain only
+forecasts whose target date is at or before ``t_k`` (see
+:func:`causal_calibration_mask`), so every calibration outcome was observed
+when the forecast is issued.
+
+- Split conformal: scores ``|log1p(y_j) - log1p(point_j)|``; the interval is
+  ``expm1(log1p(point) -/+ q)``.
+- Conformalized quantile regression (CQR): scores
+  ``max(log1p(L_j) - log1p(y_j), log1p(y_j) - log1p(U_j))``; a positive
+  ``q`` widens the model interval ``[L, U]`` and a negative ``q`` narrows it.
+
+Here ``q`` is the finite-sample conformal quantile of the scores: the
+``ceil((n + 1)(1 - a))``-th smallest of ``n`` scores. When that rank exceeds
+``n`` no finite interval has the nominal guarantee and the interval is
+``[0, inf)``. The guarantee assumes exchangeable scores; it does not hold
+when the calibration scores come from a calmer period than the test scores.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+
+ArrayLike = Union[np.ndarray, Sequence[float], float]
+
+
+def _log1p_pos(x: ArrayLike) -> np.ndarray:
+    return np.log1p(np.maximum(np.asarray(x, dtype=float), 0.0))
+
+
+def conformal_quantile(scores: ArrayLike, alpha: float) -> float:
+    """Finite-sample conformal quantile of calibration scores.
+
+    Input: ``n`` calibration scores and the miscoverage level ``a``.
+    Output: the ``ceil((n + 1)(1 - a))``-th smallest score, or ``+inf`` when
+    that rank exceeds ``n`` (fewer than ``1/a - 1`` scores).
+    """
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    s = np.sort(np.asarray(scores, dtype=float).reshape(-1))
+    n = len(s)
+    tol = 12.0 * float(np.finfo(float).eps) * float(n + 1)
+    rank = int(math.ceil((n + 1) * (1.0 - float(alpha)) - tol))
+    if n == 0 or rank > n:
+        return math.inf
+    return float(s[max(rank, 1) - 1])
+
+
+def split_conformal_interval(
+    point: float, calib_point: ArrayLike, calib_obs: ArrayLike, alpha: float
+) -> Tuple[float, float]:
+    """Split-conformal interval around a point forecast on the log(1 + y) scale.
+
+    Input: the point forecast to calibrate, the point forecasts and observed
+    values of the calibration set, and ``a``. Output: ``(lower, upper)`` with
+    the lower bound clipped at zero, or ``(0, inf)`` when the calibration set
+    is too small for level ``a``.
+    """
+    scores = np.abs(_log1p_pos(calib_obs) - _log1p_pos(calib_point))
+    q = conformal_quantile(scores, alpha)
+    center = float(_log1p_pos(point))
+    if not math.isfinite(q):
+        return 0.0, math.inf
+    return max(float(np.expm1(center - q)), 0.0), float(np.expm1(center + q))
+
+
+def cqr_interval(
+    lower: float,
+    upper: float,
+    calib_lower: ArrayLike,
+    calib_upper: ArrayLike,
+    calib_obs: ArrayLike,
+    alpha: float,
+) -> Tuple[float, float]:
+    """Conformalized quantile regression on the log(1 + y) scale.
+
+    Input: the model interval ``[lower, upper]`` to calibrate, the model
+    intervals and observed values of the calibration set, and ``a``. Output:
+    the calibrated ``(lower, upper)``. If narrowing makes the bounds cross,
+    the interval collapses to their log-scale midpoint; ``(0, inf)`` when the
+    calibration set is too small for level ``a``.
+    """
+    ly = _log1p_pos(calib_obs)
+    scores = np.maximum(_log1p_pos(calib_lower) - ly, ly - _log1p_pos(calib_upper))
+    q = conformal_quantile(scores, alpha)
+    if not math.isfinite(q):
+        return 0.0, math.inf
+    lo_log = float(_log1p_pos(lower)) - q
+    hi_log = float(_log1p_pos(upper)) + q
+    if lo_log > hi_log:
+        lo_log = hi_log = 0.5 * (lo_log + hi_log)
+    return max(float(np.expm1(lo_log)), 0.0), max(float(np.expm1(hi_log)), 0.0)
+
+
+def causal_calibration_mask(target_dates: Sequence, origin) -> np.ndarray:
+    """Which past forecasts may calibrate a forecast issued at ``origin``.
+
+    Input: the target dates of candidate calibration forecasts (one horizon)
+    and the origin date ``t_k`` of the forecast to calibrate. Output: a
+    boolean array that is ``True`` where the target date is at or before
+    ``t_k``, so the outcome was observed when the forecast is issued.
+    """
+    dates = pd.to_datetime(pd.Series(list(target_dates))).to_numpy()
+    return dates <= pd.Timestamp(origin).to_datetime64()
+
+
+def nest_central_intervals(
+    median: float, bounds: Dict[float, Tuple[float, float]]
+) -> Dict[float, Tuple[float, float]]:
+    """Make separately calibrated central intervals nested around the median.
+
+    Each level is calibrated on its own, so a wider nominal level can come out
+    narrower than an inner one. Input: the predictive median and a map from
+    ``a`` to ``(lower, upper)``. Output: the same map with every interval
+    extended, from the innermost (largest ``a``) outwards, so that
+    ``lower_wide <= lower_narrow <= median <= upper_narrow <= upper_wide``.
+    """
+    inner_lo = inner_hi = float(median)
+    nested: Dict[float, Tuple[float, float]] = {}
+    for alpha in sorted(bounds, reverse=True):
+        lo, hi = bounds[alpha]
+        inner_lo = min(float(lo), inner_lo)
+        inner_hi = max(float(hi), inner_hi)
+        nested[alpha] = (inner_lo, inner_hi)
+    return {alpha: nested[alpha] for alpha in bounds}
+
+
+def interval_score(
+    lower: ArrayLike, upper: ArrayLike, obs: ArrayLike, alpha: float
+) -> np.ndarray:
+    """Interval (Winkler) score of a central ``1 - a`` interval; lower is better.
+
+    ``IS_a = (U - L) + (2 / a) (L - y)_+ + (2 / a) (y - U)_+``.
+    """
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    obs = np.asarray(obs, dtype=float)
+    return (
+        (upper - lower)
+        + (2.0 / alpha) * np.maximum(lower - obs, 0.0)
+        + (2.0 / alpha) * np.maximum(obs - upper, 0.0)
+    )
+
+
+def weighted_interval_score(
+    median: ArrayLike,
+    bounds: Dict[float, Tuple[ArrayLike, ArrayLike]],
+    obs: ArrayLike,
+) -> np.ndarray:
+    """Weighted interval score with the median and ``J`` central intervals.
+
+    ``WIS = (0.5 |y - m| + sum_j (a_j / 2) IS_{a_j}) / (J + 0.5)``, where
+    ``bounds`` maps each ``a_j`` to its ``(lower, upper)`` arrays.
+    """
+    obs = np.asarray(obs, dtype=float)
+    total = 0.5 * np.abs(obs - np.asarray(median, dtype=float))
+    for alpha, (lo, hi) in bounds.items():
+        total = total + (alpha / 2.0) * interval_score(lo, hi, obs, alpha)
+    return total / (len(bounds) + 0.5)
+
+
+def empirical_coverage(lower: ArrayLike, upper: ArrayLike, obs: ArrayLike) -> float:
+    """Share of observations inside their closed interval ``[lower, upper]``."""
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    obs = np.asarray(obs, dtype=float)
+    if obs.size == 0:
+        raise ValueError("No observations to score")
+    return float(np.mean((obs >= lower) & (obs <= upper)))

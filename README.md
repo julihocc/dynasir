@@ -23,6 +23,7 @@ Note: DynaSIR (formerly epydemics) is the canonical package name going forward.
 -   **Result Caching**: File-based caching to avoid recomputing identical analyses.
 -   **Model Evaluation**: Tools for evaluating model performance with MAE, MSE, RMSE, MAPE, SMAPE metrics.
 -   **Visualization**: Professional plotting functions for results and forecasts.
+-   **Constrained Forecasting and Predictive Intervals** (unreleased, planned for v1.1.0): `ConstrainedSIRDModel` keeps `beta + gamma < 1` with a stick-breaking map and draws VAR Monte Carlo paths; `dynasir.analysis.intervals` calibrates them with conformal methods and scores them. See [Constrained Forecasting](docs/user-guide/constrained-forecasting.md).
 -   **Reporting Tools** (v0.11.1): Publication-ready report generation with Markdown, LaTeX, and high-DPI figure exports. See `ModelReport` class and [examples/notebooks/07_reporting_and_publication.ipynb](examples/notebooks/07_reporting_and_publication.ipynb).
 
 > **✅ Native Multi-Frequency**: v0.9.0 processes annual/monthly/weekly/business-day data without artificial daily reindexing. See [User Guide](docs/USER_GUIDE.md#annual-surveillance-data-workaround) for frequency guidance.
@@ -111,6 +112,7 @@ pip install -e .
 -   **[Tutorial](docs/tutorials/TUTORIAL.md)**: Step-by-step guide for COVID-19 forecasting
 -   **[CHANGELOG.md](docs/CHANGELOG.md)**: Version history and detailed changes
 -   **[Quick Reference](docs/QUICK_REFERENCE.md)**: Quick lookup for common workflows
+-   **[Constrained Forecasting](docs/user-guide/constrained-forecasting.md)**: `ConstrainedSIRDModel`, Monte Carlo predictive paths and conformal calibration
 
 **Developer Documentation**:
 -   **[Architecture](docs/architecture/ARCHITECTURE.md)**: High-level architecture overview
