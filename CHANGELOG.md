@@ -6,6 +6,7 @@ Agent work and repository housekeeping, by date. Library changes for releases ar
 
 - Backported the manuscript's constrained forecaster (`ConstrainedSIRDModel`: stick-breaking removal rates with `beta + gamma < 1`, guarded Stage 1 and recursion, VAR Monte Carlo paths) and conformal interval tools (`dynasir.analysis.intervals`) from `julihocc/dynasir-companion-code`, with 33 tests and the user guide page `docs/user-guide/constrained-forecasting.md` (paper issue julihocc/dynasir-paper#17, part 1).
 - Verified bit-for-bit parity with the companion code on the manuscript's datasets (see `MEMORY.md`).
+- Counted the recovery warm-up on the smoothed rows, after a Gemini review, with a length check and two regression tests; parity with the companion code now holds on the global benchmark and on panel fits with window 1, not at window 2 (see `MEMORY.md`).
 
 ## 2026-12-04
 

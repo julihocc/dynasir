@@ -27,9 +27,13 @@ where ``beta(t) > 1e-9``.
 
 The latent frame has the columns ``log_alpha``, ``rho`` (``logit`` of
 ``beta + gamma``) and ``omega`` (``logit`` of ``gamma / (beta + gamma)``).
-The fit frame drops the first ``L`` raw periods (recovery warm-up) and the
-last row (its step leaves the training window), carries a value forward over
-at most ``L`` missing rows, and drops the rows that remain incomplete.
+The fit frame drops the recovery warm-up, which is the first ``L`` rows of the
+smoothed series (there ``C(t - L)`` is not observed and the reconstruction
+would set ``R = 0``), and the last row (its step leaves the training window).
+It carries a value forward over at most ``L`` missing rows and drops the rows
+that remain incomplete. Smoothing with a window ``w > 1`` removes the first
+``w`` raw periods, so the warm-up is counted on the smoothed rows, not on the
+raw ones; this matters when the data start in the middle of an epidemic.
 """
 
 from __future__ import annotations
@@ -64,7 +68,8 @@ def _check_inputs(raw_data: pd.DataFrame, recovery_lag: int) -> None:
         raise TypeError("raw_data must have a DatetimeIndex")
     if int(recovery_lag) != recovery_lag or int(recovery_lag) < 1:
         raise ValueError(
-            f"recovery_lag must be a positive whole number of periods, got {recovery_lag}"
+            "recovery_lag must be a positive whole number of periods, "
+            f"got {recovery_lag}"
         )
     if len(raw_data) <= int(recovery_lag) + 1:
         raise ValueError(
@@ -95,6 +100,11 @@ def reconstruct_latent_rates(
     lag = int(recovery_lag)
 
     df = preprocess_data(raw_data, window=window, frequency=frequency).copy()
+    if len(df) <= lag + 1:
+        raise ValueError(
+            f"The smoothed series has {len(df)} rows; at least recovery_lag + 2 = "
+            f"{lag + 2} are needed"
+        )
     c_lag = df["C"].shift(lag).fillna(0.0)
 
     r_hat = (c_lag - df["D"]).clip(lower=0.0)
@@ -140,7 +150,8 @@ def reconstruct_latent_rates(
     )
     for col in LATENT_COLUMNS:
         df[col] = latent[col]
-    warmup_end = raw_data.index[lag - 1]
+    # Rows 0, ..., L - 1 of the smoothed series have no C(t - L).
+    warmup_end = df.index[lag - 1]
     fit_frame = (
         latent.loc[latent.index > warmup_end].iloc[:-1].ffill(limit=lag).dropna()
     )

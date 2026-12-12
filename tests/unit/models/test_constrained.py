@@ -224,6 +224,35 @@ def test_stage1_invariants_and_cohort_exit_rows_on_a_freeze():
     assert fit_frame.index.max() < stage1.index[-1]
 
 
+@pytest.mark.parametrize(
+    "freq, window, lag",
+    [("D", 7, 14), ("W-SUN", 3, 2)],
+)
+def test_warm_up_is_counted_on_the_smoothed_rows(freq, window, lag):
+    """Data that start mid-epidemic: no row with an unobserved C(t - L) is fitted."""
+    if freq == "D":
+        raw = synthetic_epidemic().iloc[100:]
+    else:
+        raw = synthetic_weekly().iloc[30:]
+    stage1, fit_frame = reconstruct_latent_rates(raw, window, freq, lag)
+    # Smoothing drops the first `window` raw periods ...
+    assert stage1.index[0] > raw.index[0]
+    # ... and the warm-up is the first `lag` smoothed rows, where C(t - L) is missing.
+    lagged = stage1["C"].shift(lag)
+    assert lagged.loc[: stage1.index[lag - 1]].isna().all()
+    assert fit_frame.index.min() > stage1.index[lag - 1]
+    assert lagged.loc[fit_frame.index].notna().all()
+    # Mid-epidemic, the last warm-up row (R = 0, then R jumps) has an outlying
+    # logit(rho); it does not reach the fit frame.
+    last_warm_up_rho = float(stage1["rho"].iloc[lag - 1])
+    assert last_warm_up_rho > float(fit_frame["rho"].max()) + 1.0
+
+
+def test_stage1_rejects_a_series_too_short_after_smoothing(daily_raw):
+    with pytest.raises(ValueError, match="smoothed series"):
+        reconstruct_latent_rates(daily_raw.iloc[:20], 7, "D", 14)
+
+
 def test_stage1_validates_its_inputs(daily_raw):
     with pytest.raises(ValueError, match="missing"):
         reconstruct_latent_rates(daily_raw.drop(columns="N"), 7, "D", 14)

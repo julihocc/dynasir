@@ -3,8 +3,12 @@
 `ConstrainedSIRDModel` and `dynasir.analysis.intervals` (planned for v1.1.0)
 provide the forecasting configuration evaluated in the DynaSIR manuscript. The
 code was prototyped and validated in the manuscript companion code
-(`julihocc/dynasir-companion-code`) and backported here; on the manuscript's
-data the library reproduces the companion forecasts bit for bit.
+(`julihocc/dynasir-companion-code`) and backported here. On the manuscript's
+global benchmark the library reproduces the companion forecasts bit for bit.
+The library counts the recovery warm-up on the smoothed rows (see Stage 1
+below); the companion code counts it on the raw rows, so with a smoothing
+window `w > 1` the two can differ when the series has infections in its
+first periods.
 
 `Model` keeps its 1.0.0 behaviour. The new classes and functions are additive.
 
@@ -37,6 +41,10 @@ lag in periods.
 - A rate is missing where its denominator is not positive. On a cohort-exit
   row (`I(t) > 0` and `I(t + 1) = 0`) the reconstruction forces
   `beta(t) + gamma(t) >= 1`, so the removal rates of that row are missing too.
+- The first `L` rows of the smoothed series are a recovery warm-up: `C(t - L)`
+  is not observed there, so they are not used for fitting. Smoothing with a
+  window `w > 1` drops the first `w` raw periods, so the warm-up is counted on
+  the smoothed rows.
 
 **Stick-breaking map.** `rho(t) = beta(t) + gamma(t)` and
 `omega(t) = gamma(t) / rho(t)`. The model forecasts the latent vector
