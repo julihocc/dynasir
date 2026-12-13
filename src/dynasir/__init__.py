@@ -48,6 +48,7 @@ from .core.exceptions import (
 )
 from .data.container import DataContainer, validate_data
 from .epydemics import process_data_from_owid
+from .models.constrained import ConstrainedSIRDModel
 from .models.sird import Model
 from .utils.transformations import prepare_for_logit_function
 
@@ -93,6 +94,7 @@ __all__ = [
     # Main classes and functions
     "DataContainer",
     "Model",
+    "ConstrainedSIRDModel",
     "process_data_from_owid",
     "validate_data",
     "prepare_for_logit_function",
