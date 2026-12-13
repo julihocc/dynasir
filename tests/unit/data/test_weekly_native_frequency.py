@@ -33,9 +33,7 @@ class TestWeeklyNativeFrequency:
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            container = DataContainer(
-                raw, mode="incidence", frequency="W", window=1
-            )
+            container = DataContainer(raw, mode="incidence", frequency="W", window=1)
 
         assert _mismatch_warnings(caught) == []
         assert container.frequency == "W"

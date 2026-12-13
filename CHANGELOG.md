@@ -4,6 +4,8 @@ Agent work and repository housekeeping, by date. Library changes for releases ar
 
 ## 2026-12-13
 
+- Prepared release 1.1.0 (author approval 2026-12-13): version 1.1.0 in `pyproject.toml`, `dynasir.__version__` and the version test; `docs/CHANGELOG.md` moves `[Unreleased]` to `[1.1.0] - 2026-12-13` and records the archival 1.0.1 release; README version line; `black` formatting of five files that failed the CI check (no code change). Merged `#191`, `#192` and `#193` into `dev` with merge commits.
+
 - Applied 12 of the 14 findings of a review with Antigravity (`agy`, Orchestrator Neon) after reproducing each: the VAR lag bound keeps residual degrees of freedom, settings must be whole numbers, an origin off the frequency's anchor raises, an anchored weekly window above 3 warns, Stage 1 rejects unsorted dates and ignores extra columns, the interval tools reject missing values, invalid miscoverage levels and arrays of different lengths, the causal mask accepts time-zone-aware dates, and the transforms and recursion reject invalid inputs; 15 new tests. Finding 6 (saturation rows) is documented as a limitation; findings 9 and 11 did not reproduce.
 - Parity with the companion code now holds on the panel too, against the companion branch that counts the warm-up on smoothed rows (see `MEMORY.md`).
 

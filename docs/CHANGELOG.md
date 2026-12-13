@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-13
+
+### Summary
+
+Adds `ConstrainedSIRDModel` and `dynasir.analysis.intervals`, the forecasting configuration and interval tools evaluated in the DynaSIR manuscript (julihocc/dynasir-paper#17), and collects the fixes made since 1.0.0. The new modules are additive; the changes to `Model` listed under Changed and Fixed come from the issues they cite.
+
 ### Added
 
 - `ConstrainedSIRDModel` (`dynasir.models.constrained`), the forecasting configuration evaluated in the DynaSIR manuscript, backported from the companion code (`julihocc/dynasir-companion-code`). The removal rates use the stick-breaking map `rho = beta + gamma`, `omega = gamma / rho`, forecast as `logit(rho)` and `logit(omega)`, so every forecast satisfies `beta > 0`, `gamma > 0` and `beta + gamma < 1`; alpha is forecast as `log(alpha)`. Stage 1 removes reconstruction residue, leaves unobserved rates missing (including cohort-exit rows, where the reconstruction forces `beta + gamma >= 1`), and rejects an origin with no active infection. The forward recursion keeps compartments non-negative and conserves the population. `simulate()` draws VAR Monte Carlo paths with Gaussian innovations of the latent process and checks that the zero-noise path equals the point forecast; `PredictivePaths.quantiles()` gives predictive bands of incident new cases and deaths. The recovery warm-up (the first `recovery_lag` rows, where `C(t - L)` is not observed) is counted on the smoothed series, so a series that starts in the middle of an epidemic does not fit rows with `R = 0`; a series that is too short after smoothing raises `ValueError`. Settings that are not whole numbers, dates that are not strictly increasing, an origin off the frequency's anchor, non-finite latent rows, and a fit frame too short for a VAR with residual degrees of freedom raise `ValueError` with the reason (the lag bound is at most `(n - k - 1) // (k + 1)` for `n` rows and `k` free columns); a weekly window above 3 with an anchored code such as `W-SUN` warns that it is capped. On the manuscript's global benchmark and country and influenza panel the library reproduces the companion forecasts and Monte Carlo paths bit for bit, once the companion code also counts the warm-up on smoothed rows (julihocc/dynasir-companion-code#15). `Model` is unchanged.
@@ -66,6 +72,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scenario ranges, and the open incidence approximation for recovery lags
   above one period (#178). The guide no longer recommends `window=3` for
   annual data, which is not smoothed.
+
+## [1.0.1] - 2026-06-28
+
+### Notes
+
+- Archival release that minted the Zenodo DOI for the Scientific Reports submission. No code changes from 1.0.0 (the package version stayed 1.0.0).
 
 ## [1.0.0] - 2026-01-13
 

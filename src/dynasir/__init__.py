@@ -3,6 +3,14 @@
 This package provides tools for modeling and analyzing epidemic data using
 discrete SIRD/SIRDV models combined with time series analysis.
 
+v1.1.0 Highlights:
+- ConstrainedSIRDModel (dynasir.models.constrained): the forecaster evaluated in
+  the DynaSIR manuscript, with beta + gamma < 1 by construction, guarded
+  reconstruction and recursion, and VAR Monte Carlo predictive paths
+- dynasir.analysis.intervals: conformal and CQR intervals, interval score,
+  weighted interval score and coverage
+- Model is unchanged by these additions
+
 v1.0.0 Highlights (rename from epydemics):
 - Official package name is dynasir on PyPI
 - Publication-ready reporting tools (ModelReport class)
@@ -11,7 +19,7 @@ v1.0.0 Highlights (rename from epydemics):
 - Model comparison utilities
 - Fractional recovery lag fix and native multi-frequency support
 
-Version: 1.0.0
+Version: 1.1.0
 """
 
 import logging
@@ -52,7 +60,7 @@ from .models.constrained import ConstrainedSIRDModel
 from .models.sird import Model
 from .utils.transformations import prepare_for_logit_function
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 __author__ = "Juliho David Castillo Colmenares"
 __email__ = "juliho.colmenares@gmail.com"
 

@@ -54,7 +54,13 @@ class TestDetection:
 
     @pytest.mark.parametrize(
         "freq, expected",
-        [("W-MON", "W"), ("QS-OCT", "QE"), ("YE-DEC", "YE"), ("BME", "ME"), (None, None)],
+        [
+            ("W-MON", "W"),
+            ("QS-OCT", "QE"),
+            ("YE-DEC", "YE"),
+            ("BME", "ME"),
+            (None, None),
+        ],
     )
     def test_base_frequency_code_ignores_anchor(self, freq, expected):
         assert base_frequency_code(freq) == expected

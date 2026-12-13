@@ -29,9 +29,7 @@ def _annual_with_gap():
 class TestMissingIncidencePeriods:
     def test_incidence_gap_is_left_undefined(self):
         incidence, _ = _annual_with_gap()
-        container = DataContainer(
-            incidence, mode="incidence", frequency="YE", window=1
-        )
+        container = DataContainer(incidence, mode="incidence", frequency="YE", window=1)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")

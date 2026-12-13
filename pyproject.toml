@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dynasir"
-version = "1.0.0"
+version = "1.1.0"
 description = "Hybrid Epidemic Intelligence: A framework for solving the inverse problem in SIRD models using dynamic parameter estimation."
 readme = "README.md"
 license = "MIT"

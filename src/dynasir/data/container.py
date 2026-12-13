@@ -166,9 +166,7 @@ class DataContainer:
 
         # Get frequency-specific handler
         self.handler = get_frequency_handler(self.frequency)
-        self.cohort = uses_cohort_semantics(
-            self.mode, self.handler.get_recovery_lag()
-        )
+        self.cohort = uses_cohort_semantics(self.mode, self.handler.get_recovery_lag())
         logging.info(
             f"Using {self.handler.__class__.__name__} for {self.frequency} frequency"
         )
