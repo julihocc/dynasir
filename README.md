@@ -2,11 +2,13 @@
 
 Note: DynaSIR (formerly epydemics) is the canonical package name going forward.
 
-**Version 1.0.0** - Official dynasir release and publication-ready reporting tools
+**Version 1.1.0** - Adds the constrained forecaster and conformal interval tools of the DynaSIR manuscript
 
 `dynasir` is a Python library for epidemiological modeling and forecasting. It provides tools for creating, fitting, and evaluating discrete SIRD/SIRDV models with time-dependent parameters. The library is designed to be flexible and extensible, allowing users to easily incorporate their own data and models.
 
 **📖 New Users?** Start with the **[User Guide](docs/USER_GUIDE.md)** to understand when and how to use dynasir.
+
+✨ **v1.1.0 Features**: `ConstrainedSIRDModel` keeps `beta + gamma < 1` in every forecast and draws VAR Monte Carlo predictive paths; `dynasir.analysis.intervals` calibrates them with conformal and CQR intervals and scores them with the weighted interval score. See [Constrained Forecasting](docs/user-guide/constrained-forecasting.md).
 
 ✨ **v1.0.0 Features**: Publication-ready reporting tools with ModelReport class for Markdown, LaTeX, and high-DPI figure export. See [Reporting Guide](docs/REPORTING_GUIDE.md) for complete workflow examples.
 

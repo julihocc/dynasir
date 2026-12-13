@@ -30,7 +30,7 @@ def test_package_version():
     import dynasir
 
     assert hasattr(dynasir, "__version__")
-    assert dynasir.__version__ == "1.0.0"
+    assert dynasir.__version__ == "1.1.0"
 
 
 def test_package_metadata():

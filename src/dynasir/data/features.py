@@ -288,9 +288,7 @@ def feature_engineering(
     logging.debug(f"When completing assignments, columns are {engineered_data.columns}")
 
     # Prepare rates for logit transformation and apply it
-    engineered_data = prepare_for_logit_function(
-        engineered_data, log_alpha=log_alpha
-    )
+    engineered_data = prepare_for_logit_function(engineered_data, log_alpha=log_alpha)
     engineered_data = add_logit_ratios(
         engineered_data, cohort=cohort, log_alpha=log_alpha
     )
