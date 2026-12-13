@@ -80,6 +80,8 @@ def fit_latent_process(fit_frame: pd.DataFrame, max_lag: int) -> LatentProcess:
     """
     if fit_frame.empty:
         raise ValueError("The latent fit frame is empty; no rate is observed.")
+    if not np.isfinite(fit_frame.to_numpy(dtype=float)).all():
+        raise ValueError("The latent fit frame must contain only finite values")
     if int(max_lag) < 1:
         raise ValueError(f"max_lag must be at least 1, got {max_lag}")
 
@@ -89,7 +91,19 @@ def fit_latent_process(fit_frame: pd.DataFrame, max_lag: int) -> LatentProcess:
         c for c in cols if np.isfinite(col_std[c]) and col_std[c] >= MIN_LATENT_COL_STD
     )
     const_values = {c: float(fit_frame[c].iloc[-1]) for c in cols if c not in varying}
-    lag_bound = min(int(max_lag), max(1, (len(fit_frame) - 3) // max(1, len(varying))))
+    n_rows, k = len(fit_frame), len(varying)
+    lag_bound = min(int(max_lag), max(1, (n_rows - 3) // max(1, k)))
+    if k >= 1:
+        # A lag-p model with intercept keeps n - p rows for k p + 1 coefficients
+        # per equation; a nonsingular innovation covariance needs at least k
+        # residual degrees of freedom, so p <= (n - k - 1) / (k + 1).
+        feasible = (n_rows - k - 1) // (k + 1)
+        if feasible < 1:
+            raise ValueError(
+                f"The latent fit frame has {n_rows} rows for {k} varying "
+                f"column(s); at least {2 * k + 2} are needed to fit lag 1"
+            )
+        lag_bound = min(lag_bound, feasible)
 
     fitted: Any = None
     if len(varying) >= 2:
@@ -195,6 +209,8 @@ def covariance_factor(sigma_u: np.ndarray) -> np.ndarray:
     Raises ``ValueError`` when an eigenvalue is clearly negative.
     """
     arr = np.asarray(sigma_u, dtype=float)
+    if not np.isfinite(arr).all():
+        raise ValueError("Innovation covariance must contain only finite values")
     try:
         return np.linalg.cholesky(arr)
     except np.linalg.LinAlgError:

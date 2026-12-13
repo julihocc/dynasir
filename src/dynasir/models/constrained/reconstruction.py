@@ -66,6 +66,8 @@ def _check_inputs(raw_data: pd.DataFrame, recovery_lag: int) -> None:
         )
     if not isinstance(raw_data.index, pd.DatetimeIndex):
         raise TypeError("raw_data must have a DatetimeIndex")
+    if raw_data.index.has_duplicates or not raw_data.index.is_monotonic_increasing:
+        raise ValueError("raw_data must have strictly increasing dates")
     if int(recovery_lag) != recovery_lag or int(recovery_lag) < 1:
         raise ValueError(
             "recovery_lag must be a positive whole number of periods, "
@@ -99,7 +101,9 @@ def reconstruct_latent_rates(
     _check_inputs(raw_data, recovery_lag)
     lag = int(recovery_lag)
 
-    df = preprocess_data(raw_data, window=window, frequency=frequency).copy()
+    df = preprocess_data(
+        raw_data[list(_REQUIRED_COLUMNS)], window=window, frequency=frequency
+    ).copy()
     if len(df) <= lag + 1:
         raise ValueError(
             f"The smoothed series has {len(df)} rows; at least recovery_lag + 2 = "

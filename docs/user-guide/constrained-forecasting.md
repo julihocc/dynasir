@@ -55,7 +55,11 @@ map back to `beta = rho (1 - omega) > 0` and `gamma = rho omega > 0` with
 **Stage 2 (latent process).**
 `y(t) = c + A_1 y(t - 1) + ... + A_p y(t - p) + u(t)` with
 `u(t) ~ N(0, Sigma_u)`. The lag order `p` is chosen by AIC up to
-`min(max_lag, max(1, (n - 3) // k))`. Columns with a sample standard deviation
+`min(max_lag, max(1, (n - 3) // k), (n - k - 1) // (k + 1))`, where `n` is the
+number of fit rows and `k` the number of varying columns. The last term keeps
+at least `k` residual degrees of freedom, so the innovation covariance can be
+estimated; a fit frame with fewer than `2k + 2` rows raises `ValueError`.
+Columns with a sample standard deviation
 below `1e-6` are held at their last value; with one varying column the model
 is a fixed-order autoregression (`var_path` reports which case applied).
 
@@ -128,4 +132,18 @@ them.
 - The model needs an active epidemic at the origin: `fit()` raises
   `ValueError` when the reconstructed `I(t_0)` is zero.
 - Vaccination (`V`), incidence-mode input and fractional recovery lags are
-  not supported by `ConstrainedSIRDModel`; use `Model` for those.
+  not supported by `ConstrainedSIRDModel`; use `Model` for those. The
+  window, recovery lag, maximum lag, horizon and number of paths must be
+  whole numbers (a `ValueError` names the setting otherwise), and the data
+  must have strictly increasing dates.
+- Weekly data is smoothed over at most 3 weeks; `fit()` warns when a larger
+  window is requested with an anchored weekly code such as `W-SUN`. Pass the
+  anchored code that matches the dates (for example `W-MON` for Monday
+  data): `fit()` raises `ValueError` when the origin is not on the
+  frequency's anchor, because the forecast dates would skip a period.
+- A row that is not a cohort exit can still have `beta + gamma >= 1` when
+  the whole active pool is replaced within one period. Stage 1 clips such a
+  row to `logit(rho) = logit(1 - 1e-10)`, about 23, as the companion code
+  does. The manuscript's tuned fits have no such rows; some fits with a
+  3-period window on the weekly India series do. Masking these rows like
+  cohort exits would change those fits, so it is left for a later release.

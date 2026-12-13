@@ -39,6 +39,28 @@ def _log1p_pos(x: ArrayLike) -> np.ndarray:
     return np.log1p(np.maximum(np.asarray(x, dtype=float), 0.0))
 
 
+def _check_alpha(alpha: float) -> float:
+    if not 0.0 < float(alpha) < 1.0:
+        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+    return float(alpha)
+
+
+def _no_nan(name: str, x: ArrayLike) -> np.ndarray:
+    arr = np.asarray(x, dtype=float)
+    if np.isnan(arr).any():
+        raise ValueError(f"{name} contains NaN")
+    return arr
+
+
+def _calibration_arrays(**arrays: ArrayLike) -> Dict[str, np.ndarray]:
+    """Flatten calibration inputs to 1-D, reject NaN and check equal lengths."""
+    out = {name: _no_nan(name, x).reshape(-1) for name, x in arrays.items()}
+    lengths = {name: arr.size for name, arr in out.items()}
+    if len(set(lengths.values())) > 1:
+        raise ValueError(f"Calibration inputs differ in length: {lengths}")
+    return out
+
+
 def conformal_quantile(scores: ArrayLike, alpha: float) -> float:
     """Finite-sample conformal quantile of calibration scores.
 
@@ -46,9 +68,8 @@ def conformal_quantile(scores: ArrayLike, alpha: float) -> float:
     Output: the ``ceil((n + 1)(1 - a))``-th smallest score, or ``+inf`` when
     that rank exceeds ``n`` (fewer than ``1/a - 1`` scores).
     """
-    if not 0.0 < float(alpha) < 1.0:
-        raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-    s = np.sort(np.asarray(scores, dtype=float).reshape(-1))
+    _check_alpha(alpha)
+    s = np.sort(_no_nan("scores", scores).reshape(-1))
     n = len(s)
     tol = 12.0 * float(np.finfo(float).eps) * float(n + 1)
     rank = int(math.ceil((n + 1) * (1.0 - float(alpha)) - tol))
@@ -67,9 +88,10 @@ def split_conformal_interval(
     the lower bound clipped at zero, or ``(0, inf)`` when the calibration set
     is too small for level ``a``.
     """
-    scores = np.abs(_log1p_pos(calib_obs) - _log1p_pos(calib_point))
+    cal = _calibration_arrays(calib_point=calib_point, calib_obs=calib_obs)
+    scores = np.abs(_log1p_pos(cal["calib_obs"]) - _log1p_pos(cal["calib_point"]))
     q = conformal_quantile(scores, alpha)
-    center = float(_log1p_pos(point))
+    center = float(_log1p_pos(_no_nan("point", point)))
     if not math.isfinite(q):
         return 0.0, math.inf
     return max(float(np.expm1(center - q)), 0.0), float(np.expm1(center + q))
@@ -91,13 +113,18 @@ def cqr_interval(
     the interval collapses to their log-scale midpoint; ``(0, inf)`` when the
     calibration set is too small for level ``a``.
     """
-    ly = _log1p_pos(calib_obs)
-    scores = np.maximum(_log1p_pos(calib_lower) - ly, ly - _log1p_pos(calib_upper))
+    cal = _calibration_arrays(
+        calib_lower=calib_lower, calib_upper=calib_upper, calib_obs=calib_obs
+    )
+    ly = _log1p_pos(cal["calib_obs"])
+    scores = np.maximum(
+        _log1p_pos(cal["calib_lower"]) - ly, ly - _log1p_pos(cal["calib_upper"])
+    )
     q = conformal_quantile(scores, alpha)
     if not math.isfinite(q):
         return 0.0, math.inf
-    lo_log = float(_log1p_pos(lower)) - q
-    hi_log = float(_log1p_pos(upper)) + q
+    lo_log = float(_log1p_pos(_no_nan("lower", lower))) - q
+    hi_log = float(_log1p_pos(_no_nan("upper", upper))) + q
     if lo_log > hi_log:
         lo_log = hi_log = 0.5 * (lo_log + hi_log)
     return max(float(np.expm1(lo_log)), 0.0), max(float(np.expm1(hi_log)), 0.0)
@@ -111,8 +138,8 @@ def causal_calibration_mask(target_dates: Sequence, origin) -> np.ndarray:
     boolean array that is ``True`` where the target date is at or before
     ``t_k``, so the outcome was observed when the forecast is issued.
     """
-    dates = pd.to_datetime(pd.Series(list(target_dates))).to_numpy()
-    return dates <= pd.Timestamp(origin).to_datetime64()
+    dates = pd.DatetimeIndex(pd.to_datetime(list(target_dates)))
+    return np.asarray(dates <= pd.Timestamp(origin), dtype=bool)
 
 
 def nest_central_intervals(
@@ -126,6 +153,8 @@ def nest_central_intervals(
     extended, from the innermost (largest ``a``) outwards, so that
     ``lower_wide <= lower_narrow <= median <= upper_narrow <= upper_wide``.
     """
+    for alpha in bounds:
+        _check_alpha(alpha)
     inner_lo = inner_hi = float(median)
     nested: Dict[float, Tuple[float, float]] = {}
     for alpha in sorted(bounds, reverse=True):
@@ -143,6 +172,7 @@ def interval_score(
 
     ``IS_a = (U - L) + (2 / a) (L - y)_+ + (2 / a) (y - U)_+``.
     """
+    alpha = _check_alpha(alpha)
     lower = np.asarray(lower, dtype=float)
     upper = np.asarray(upper, dtype=float)
     obs = np.asarray(obs, dtype=float)
@@ -163,6 +193,8 @@ def weighted_interval_score(
     ``WIS = (0.5 |y - m| + sum_j (a_j / 2) IS_{a_j}) / (J + 0.5)``, where
     ``bounds`` maps each ``a_j`` to its ``(lower, upper)`` arrays.
     """
+    for alpha in bounds:
+        _check_alpha(alpha)
     obs = np.asarray(obs, dtype=float)
     total = 0.5 * np.abs(obs - np.asarray(median, dtype=float))
     for alpha, (lo, hi) in bounds.items():
@@ -171,10 +203,13 @@ def weighted_interval_score(
 
 
 def empirical_coverage(lower: ArrayLike, upper: ArrayLike, obs: ArrayLike) -> float:
-    """Share of observations inside their closed interval ``[lower, upper]``."""
-    lower = np.asarray(lower, dtype=float)
-    upper = np.asarray(upper, dtype=float)
-    obs = np.asarray(obs, dtype=float)
+    """Share of observations inside their closed interval ``[lower, upper]``.
+
+    ``NaN`` in any input raises ``ValueError`` rather than counting as a miss.
+    """
+    lower = _no_nan("lower", lower)
+    upper = _no_nan("upper", upper)
+    obs = _no_nan("obs", obs)
     if obs.size == 0:
         raise ValueError("No observations to score")
     return float(np.mean((obs >= lower) & (obs <= upper)))

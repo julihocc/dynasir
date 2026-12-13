@@ -2,6 +2,11 @@
 
 Agent work and repository housekeeping, by date. Library changes for releases are in `docs/CHANGELOG.md`.
 
+## 2026-12-13
+
+- Applied 12 of the 14 findings of a review with Antigravity (`agy`, Orchestrator Neon) after reproducing each: the VAR lag bound keeps residual degrees of freedom, settings must be whole numbers, an origin off the frequency's anchor raises, an anchored weekly window above 3 warns, Stage 1 rejects unsorted dates and ignores extra columns, the interval tools reject missing values, invalid miscoverage levels and arrays of different lengths, the causal mask accepts time-zone-aware dates, and the transforms and recursion reject invalid inputs; 15 new tests. Finding 6 (saturation rows) is documented as a limitation; findings 9 and 11 did not reproduce.
+- Parity with the companion code now holds on the panel too, against the companion branch that counts the warm-up on smoothed rows (see `MEMORY.md`).
+
 ## 2026-12-12
 
 - Backported the manuscript's constrained forecaster (`ConstrainedSIRDModel`: stick-breaking removal rates with `beta + gamma < 1`, guarded Stage 1 and recursion, VAR Monte Carlo paths) and conformal interval tools (`dynasir.analysis.intervals`) from `julihocc/dynasir-companion-code`, with 33 tests and the user guide page `docs/user-guide/constrained-forecasting.md` (paper issue julihocc/dynasir-paper#17, part 1).

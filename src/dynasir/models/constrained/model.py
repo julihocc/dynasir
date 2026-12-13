@@ -24,12 +24,13 @@ data after the origin.
 from __future__ import annotations
 
 import dataclasses
-from typing import Dict, Optional, Sequence, Union
+import warnings
+from typing import Any, Dict, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
 
-from ...data.frequency_handlers import make_forecast_index
+from ...data.frequency_handlers import base_frequency_code, make_forecast_index
 from .dynamics import backward_increments, simulate_sird_guarded
 from .latent import (
     LatentProcess,
@@ -48,6 +49,21 @@ MC_PARITY_REL_TOL = 1e-8
 DEFAULT_QUANTILE_LEVELS = (0.025, 0.1, 0.25, 0.5, 0.75, 0.9, 0.975)
 
 SeedLike = Union[None, int, Sequence[int], np.random.SeedSequence]
+
+
+def _whole_number(value: Any, name: str, minimum: int = 1) -> int:
+    """Return ``value`` as an int if it is a whole number ``>= minimum``."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a whole number, got {value!r}")
+    try:
+        as_float = float(value)
+    except (TypeError, ValueError):
+        raise TypeError(f"{name} must be a whole number, got {value!r}") from None
+    if not np.isfinite(as_float) or int(as_float) != as_float:
+        raise ValueError(f"{name} must be a whole number, got {value!r}")
+    if int(as_float) < minimum:
+        raise ValueError(f"{name} must be at least {minimum}, got {value!r}")
+    return int(as_float)
 
 
 def _integrate(
@@ -128,9 +144,12 @@ class PredictivePaths:
             "gamma",
         ):
             raise ValueError(f"Unknown outcome: {outcome}")
-        values = np.quantile(getattr(self, outcome), list(levels), axis=0)
+        level_list = [float(lv) for lv in levels]
+        if not level_list:
+            raise ValueError("levels must contain at least one quantile level")
+        values = np.quantile(getattr(self, outcome), level_list, axis=0)
         return pd.DataFrame(
-            {float(lv): row for lv, row in zip(levels, values)}, index=self.index
+            {lv: row for lv, row in zip(level_list, values)}, index=self.index
         )
 
 
@@ -172,10 +191,10 @@ class ConstrainedSIRDModel:
         if stop is not None:
             data = raw_data.loc[raw_data.index <= pd.Timestamp(stop)]
         self.raw_data = data.copy()
-        self.window = int(window)
+        self.window = _whole_number(window, "window")
         self.frequency = frequency
-        self.recovery_lag = int(recovery_lag)
-        self.max_lag = int(max_lag)
+        self.recovery_lag = _whole_number(recovery_lag, "recovery_lag")
+        self.max_lag = _whole_number(max_lag, "max_lag")
         self.stage1: Optional[pd.DataFrame] = None
         self.fit_frame: Optional[pd.DataFrame] = None
         self.process: Optional[LatentProcess] = None
@@ -189,12 +208,33 @@ class ConstrainedSIRDModel:
 
         Raises ``ValueError`` when the origin is degenerate (no active
         infection at the last row), because the recursion cannot move from
-        ``I(t_0) = 0``.
+        ``I(t_0) = 0``, and when the origin date does not fall on the anchor
+        of ``frequency`` (for example Monday dates with ``"W"``, which pandas
+        anchors on Sunday), because the forecast dates would be shifted.
         """
+        if (
+            base_frequency_code(self.frequency) == "W"
+            and str(self.frequency).upper() != "W"
+            and self.window > 3
+        ):
+            warnings.warn(
+                f"window={self.window} with frequency={self.frequency!r} smooths "
+                f"over {self.window} weeks; preprocess_data caps the window at 3 "
+                "only for frequency 'W'. Pass window <= 3 for weekly data.",
+                UserWarning,
+                stacklevel=2,
+            )
         stage1, fit_frame = reconstruct_latent_rates(
             self.raw_data, self.window, self.frequency, self.recovery_lag
         )
         t0 = stage1.index[-1]
+        offset = pd.tseries.frequencies.to_offset(self.frequency)
+        if not offset.is_on_offset(t0):
+            raise ValueError(
+                f"The origin {t0.date()} does not fall on frequency "
+                f"{self.frequency!r}; pass the frequency that matches the dates "
+                "(for example 'W-MON' for weekly data dated on Mondays)"
+            )
         if not float(stage1.loc[t0, "I"]) > 0.0:
             raise ValueError(
                 f"Degenerate forecast origin at {t0}: reconstructed I(t0) = "
@@ -230,8 +270,9 @@ class ConstrainedSIRDModel:
     def forecast_index(self, steps: int) -> pd.DatetimeIndex:
         """The ``H`` forecast dates after the origin."""
         self._require_fit()
+        steps = _whole_number(steps, "steps")
         return make_forecast_index(
-            self.stage1.index, steps=int(steps), frequency=self.frequency
+            self.stage1.index, steps=steps, frequency=self.frequency
         )
 
     # ------------------------------------------------------------------
@@ -246,6 +287,7 @@ class ConstrainedSIRDModel:
         incident counts ``new_cases`` and ``new_deaths``.
         """
         self._require_fit()
+        steps = _whole_number(steps, "steps")
         z = forecast_latent_point(self.process, steps)
         cols = self.process.cols
         a, b, g = latent_to_rates(
@@ -300,8 +342,8 @@ class ConstrainedSIRDModel:
             rng: Random generator to use.
         """
         self._require_fit()
-        if int(n_paths) < 1:
-            raise ValueError(f"n_paths must be at least 1, got {n_paths}")
+        steps = _whole_number(steps, "steps")
+        n_paths = _whole_number(n_paths, "n_paths")
         generator = rng if rng is not None else np.random.default_rng(seed)
         row0 = self.stage1.loc[self.origin]
 

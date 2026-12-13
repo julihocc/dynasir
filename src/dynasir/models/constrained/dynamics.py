@@ -48,8 +48,19 @@ def simulate_sird_guarded(
         raise ValueError(
             f"Unsupported mixing_mode: {mixing_mode}. Use one of {MIXING_MODES}."
         )
-
     steps = len(alpha_seq)
+    if not len(beta_seq) == len(gamma_seq) == steps:
+        raise ValueError("alpha_seq, beta_seq and gamma_seq must have equal lengths")
+    state = np.array([s0, i0, r0, d0, n0], dtype=float)
+    rates = np.concatenate(
+        [
+            np.asarray(x, dtype=float).reshape(-1)
+            for x in (alpha_seq, beta_seq, gamma_seq)
+        ]
+    )
+    if not (np.isfinite(state).all() and np.isfinite(rates).all()):
+        raise ValueError("The origin state and the rates must be finite")
+
     S = np.zeros(steps + 1, dtype=float)
     I = np.zeros(steps + 1, dtype=float)  # noqa: E741 (compartment name)
     R = np.zeros(steps + 1, dtype=float)

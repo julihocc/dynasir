@@ -37,7 +37,8 @@ def test_interval_score_closed_forms():
     )
 
 
-def test_weighted_interval_score_equals_mean_pinball_loss():
+def test_weighted_interval_score_equals_twice_the_mean_pinball_loss():
+    """WIS equals the mean of 2 x pinball loss over the 2J + 1 quantiles."""
     rng = np.random.default_rng(12)
     n = 500
     y = rng.lognormal(3.0, 1.0, n)
@@ -129,3 +130,63 @@ def test_empirical_coverage_counts_closed_intervals():
     assert empirical_coverage([0, 0, 0, 0], [1, 1, 1, 1], [0, 1, 2, -1]) == 0.5
     with pytest.raises(ValueError):
         empirical_coverage([], [], [])
+
+
+def test_conformal_quantile_rejects_nan_and_handles_rounding():
+    with pytest.raises(ValueError, match="NaN"):
+        conformal_quantile(np.concatenate([np.arange(1.0, 11.0), [np.nan]]), 0.6)
+    # (n + 1)(1 - a) = 10 x 0.3 is 3 in exact arithmetic but 3.0000000000000004
+    # in float64; the rank must be 3, not 4.
+    assert conformal_quantile(np.arange(1.0, 10.0), 0.7) == 3.0
+
+
+def test_calibration_inputs_must_be_finite_and_of_equal_length():
+    with pytest.raises(ValueError, match="NaN"):
+        split_conformal_interval(
+            100.0, np.ones(20), np.append(np.ones(19), np.nan), 0.05
+        )
+    with pytest.raises(ValueError, match="length"):
+        split_conformal_interval(10.0, np.ones(10), np.ones(11), 0.05)
+    with pytest.raises(ValueError, match="length"):
+        cqr_interval(1.0, 2.0, np.ones(5), np.ones(5), np.ones(6), 0.2)
+    # A (10, 1) column is flattened, not broadcast against (10,): 10 scores are
+    # too few for a = 0.05.
+    assert split_conformal_interval(10.0, np.ones(10), np.ones((10, 1)), 0.05) == (
+        0.0,
+        math.inf,
+    )
+
+
+def test_scores_reject_an_invalid_alpha():
+    for alpha in (0.0, -0.5, 1.0):
+        with pytest.raises(ValueError, match="alpha"):
+            interval_score(2.0, 6.0, 10.0, alpha)
+        with pytest.raises(ValueError, match="alpha"):
+            weighted_interval_score(4.0, {alpha: (2.0, 6.0)}, 10.0)
+        with pytest.raises(ValueError, match="alpha"):
+            nest_central_intervals(4.0, {alpha: (2.0, 6.0)})
+
+
+def test_causal_mask_accepts_timezone_aware_dates():
+    dates = pd.date_range("2022-01-01", periods=4, freq="W", tz="UTC")
+    mask = causal_calibration_mask(dates, pd.Timestamp("2022-01-15", tz="UTC"))
+    assert mask.tolist() == [True, True, False, False]
+
+
+def test_empirical_coverage_rejects_nan():
+    with pytest.raises(ValueError, match="NaN"):
+        empirical_coverage([0.0, 0.0], [10.0, 10.0], [5.0, np.nan])
+
+
+def test_cqr_covers_at_the_nominal_rate_on_exchangeable_data():
+    rng = np.random.default_rng(5)
+    alpha, n_cal, trials = 0.2, 99, 2000
+    hits = 0
+    for _ in range(trials):
+        y = rng.lognormal(3.0, 0.6, n_cal + 1)
+        center = y * rng.lognormal(0.0, 0.3, n_cal + 1)
+        lo, hi = center * 0.9, center * 1.1  # a model interval that is too narrow
+        out = cqr_interval(lo[-1], hi[-1], lo[:-1], hi[:-1], y[:-1], alpha)
+        hits += out[0] <= y[-1] <= out[1]
+    # Finite-sample guarantee: coverage >= 1 - a (Monte Carlo SE about 0.009).
+    assert hits / trials >= 1.0 - alpha - 0.03

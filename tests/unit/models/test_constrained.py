@@ -7,6 +7,7 @@ These tests check the mathematical properties on synthetic data; the
 bit-for-bit parity with the companion code is checked there.
 """
 
+import math
 import warnings
 
 import numpy as np
@@ -475,3 +476,125 @@ def test_stock_model_is_unchanged_by_the_new_module(daily_raw):
         model.run_simulations(n_jobs=1)
         model.generate_result()
     assert "C" in model.results
+
+
+# ---------------------------------------------------------------------------
+# Review fixes (agy review of pull request #193)
+# ---------------------------------------------------------------------------
+
+
+def _var2_frame(n=300, seed=3):
+    """A stable VAR(2) with non-symmetric cross-lag coupling."""
+    rng = np.random.default_rng(seed)
+    a1 = np.array([[0.5, 0.2, 0.0], [-0.1, 0.4, 0.15], [0.05, 0.0, 0.3]])
+    a2 = np.array([[-0.3, 0.0, 0.1], [0.2, -0.25, 0.0], [0.0, 0.1, -0.2]])
+    c = np.array([-1.0, -1.0, -2.0])
+    y = np.zeros((n + 50, 3))
+    for t in range(2, n + 50):
+        y[t] = c + a1 @ y[t - 1] + a2 @ y[t - 2] + rng.normal(0.0, 0.05, 3)
+    idx = pd.date_range(end="2022-05-22", periods=n, freq="W-SUN")
+    return pd.DataFrame(y[50:], index=idx, columns=["log_alpha", "rho", "omega"])
+
+
+@pytest.mark.parametrize("overrides", [{}, {"omega": -4.0}])
+def test_zero_noise_paths_follow_the_lagged_recursion(overrides):
+    frame = _var2_frame()
+    for col, val in overrides.items():
+        frame[col] = val
+    proc = fit_latent_process(frame, 3)
+    assert proc.var_path == ("full_var" if not overrides else "partial_var")
+    assert proc.k_ar >= 2
+    point = forecast_latent_point(proc, 6)
+    zero = simulate_latent_paths(proc, 6, 1, rng=None)[0]
+    np.testing.assert_allclose(zero, point, rtol=1e-12, atol=1e-12)
+    # Hand-written recursion y(t) = c + sum_l A_l y(t - l) on the varying columns.
+    var_idx = [proc.cols.index(c) for c in proc.varying_cols]
+    hist = [row for row in proc.history]
+    for h in range(6):
+        y_next = proc.intercept + sum(
+            proc.coefs[lag] @ hist[-1 - lag] for lag in range(proc.k_ar)
+        )
+        np.testing.assert_allclose(point[h, var_idx], y_next, rtol=1e-10)
+        hist.append(y_next)
+
+
+def test_lag_bound_keeps_residual_degrees_of_freedom():
+    rng = np.random.default_rng(1)
+    frame = pd.DataFrame(
+        rng.normal(size=(12, 3)),
+        columns=["log_alpha", "rho", "omega"],
+        index=pd.date_range("2020-01-05", periods=12, freq="W-SUN"),
+    )
+    proc = fit_latent_process(frame, 3)
+    assert proc.lag_bound == (12 - 3 - 1) // 4 == 2
+    one = frame.assign(rho=-2.0, omega=-3.0).iloc[:6]
+    assert fit_latent_process(one, 3).lag_bound == 2
+    with pytest.raises(ValueError, match="at least 8"):
+        fit_latent_process(frame.iloc[:7], 3)
+    with_nan = frame.copy()
+    with_nan.iloc[3, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        fit_latent_process(with_nan, 2)
+
+
+def test_model_rejects_settings_that_are_not_whole_numbers(daily_raw):
+    with pytest.raises(ValueError, match="recovery_lag"):
+        ConstrainedSIRDModel(daily_raw, recovery_lag=1.5)
+    with pytest.raises(ValueError, match="window"):
+        ConstrainedSIRDModel(daily_raw, window=0)
+    with pytest.raises(TypeError, match="max_lag"):
+        ConstrainedSIRDModel(daily_raw, max_lag=True)
+    model = ConstrainedSIRDModel(daily_raw, window=7, frequency="D").fit()
+    for steps in (0, -1, 2.5):
+        with pytest.raises((ValueError, TypeError)):
+            model.forecast(steps)
+    paths = model.simulate(5, n_paths=20, seed=1)
+    levels = (q for q in (0.1, 0.5, 0.9))
+    assert list(paths.quantiles("new_cases", levels=levels).columns) == [0.1, 0.5, 0.9]
+
+
+def test_model_rejects_dates_off_the_frequency_anchor():
+    raw = synthetic_weekly()
+    raw.index = pd.date_range("2021-01-04", periods=len(raw), freq="W-MON")
+    with pytest.raises(ValueError, match="W-MON"):
+        ConstrainedSIRDModel(raw, window=1, frequency="W", recovery_lag=2).fit()
+    model = ConstrainedSIRDModel(raw, window=1, frequency="W-MON", recovery_lag=2).fit()
+    dates = model.forecast(3).index
+    assert dates[0] == model.origin + pd.Timedelta(days=7)
+    assert (dates.dayofweek == 0).all()
+
+
+def test_weekly_window_above_three_warns_for_anchored_codes():
+    raw = synthetic_weekly()
+    with pytest.warns(UserWarning, match="caps the window at 3"):
+        ConstrainedSIRDModel(raw, window=7, frequency="W-SUN", recovery_lag=2).fit()
+
+
+def test_stage1_rejects_unsorted_dates_and_ignores_extra_columns(daily_raw):
+    with pytest.raises(ValueError, match="increasing"):
+        reconstruct_latent_rates(daily_raw.iloc[::-1], 7, "D", 14)
+    with pytest.raises(ValueError, match="increasing"):
+        reconstruct_latent_rates(
+            pd.concat([daily_raw.iloc[:50], daily_raw.iloc[49:]]), 7, "D", 14
+        )
+    _, plain = reconstruct_latent_rates(daily_raw, 7, "D", 14)
+    _, extra = reconstruct_latent_rates(daily_raw.assign(country="World"), 7, "D", 14)
+    pd.testing.assert_frame_equal(plain, extra)
+
+
+def test_guards_change_an_inadmissible_step():
+    args = (900.0, 100.0, 50.0, 0.0, 1050.0, [0.2], [0.8], [0.5])
+    _, i_raw, _, _ = simulate_sird_guarded(*args, guard_nonneg=False)
+    _, i_grd, r_grd, d_grd = simulate_sird_guarded(*args, guard_nonneg=True)
+    assert i_raw[0] < 0.0
+    assert i_grd[0] >= 0.0 and r_grd[0] >= 50.0 and d_grd[0] >= 0.0
+
+
+def test_transforms_and_recursion_reject_invalid_rates():
+    assert all(math.isnan(v) for v in stick_breaking_forward(-0.1, 0.5))
+    with pytest.raises(ValueError, match="finite"):
+        simulate_sird_guarded(900, 100, 0, 0, 1000, [np.nan], [0.1], [0.05])
+    with pytest.raises(ValueError, match="equal lengths"):
+        simulate_sird_guarded(900, 100, 0, 0, 1000, [0.1, 0.1], [0.1], [0.05])
+    with pytest.raises(ValueError, match="finite"):
+        covariance_factor(np.array([[1.0, np.nan], [np.nan, 1.0]]))

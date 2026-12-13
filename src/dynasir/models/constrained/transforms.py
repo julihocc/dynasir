@@ -72,14 +72,21 @@ def stick_breaking_forward(
     Input: recovery and death rates (scalars or arrays of the same shape).
     Output: ``z_rho = logit(beta + gamma)`` and
     ``z_omega = logit(gamma / (beta + gamma))``, both clipped as in
-    :func:`bounded_logit`. Entries with a non-positive or non-finite sum give
-    ``NaN``.
+    :func:`bounded_logit`. Entries with a negative rate, a non-finite rate or
+    a non-positive sum give ``NaN``.
     """
     scalar = np.isscalar(beta) and np.isscalar(gamma)
     b = np.asarray(beta, dtype=float)
     g = np.asarray(gamma, dtype=float)
     rho = b + g
-    valid = np.isfinite(rho) & (rho > 0.0) & np.isfinite(b) & np.isfinite(g)
+    valid = (
+        np.isfinite(rho)
+        & (rho > 0.0)
+        & np.isfinite(b)
+        & np.isfinite(g)
+        & (b >= 0.0)
+        & (g >= 0.0)
+    )
     with np.errstate(divide="ignore", invalid="ignore"):
         omega = np.where(valid, g / rho, np.nan)
     z_rho = bounded_logit(np.where(valid, rho, np.nan), eps=eps)
