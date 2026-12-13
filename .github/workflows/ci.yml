@@ -20,10 +20,28 @@ jobs:
         submodules: true
         
     - name: Set up Python ${{ matrix.python-version }}
+      if: matrix.python-version != '3.9'
       uses: actions/setup-python@v4
       with:
         python-version: ${{ matrix.python-version }}
-        
+
+    # actions/python-versions has no CPython 3.9 build for the current
+    # ubuntu-latest image (Ubuntu 26.04), so setup-python fails there.
+    # uv installs a standalone 3.9 build into an activated virtual
+    # environment instead; pip is seeded so the steps below run unchanged.
+    - name: Set up Python 3.9 with uv
+      if: matrix.python-version == '3.9'
+      uses: astral-sh/setup-uv@v6
+      with:
+        python-version: "3.9"
+        activate-environment: true
+
+    - name: Seed pip into the uv environment
+      if: matrix.python-version == '3.9'
+      run: |
+        uv pip install pip
+        python --version
+
     - name: Cache pip dependencies
       uses: actions/cache@v3
       with:
