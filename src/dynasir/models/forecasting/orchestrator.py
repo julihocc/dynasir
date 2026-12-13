@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional
 import numpy as np
 import pandas as pd
 
+from ...core.config import get_settings
 from ...core.constants import FORECASTING_LEVELS, LOGIT_RATIOS
 from ...data.frequency_handlers import make_forecast_index
 from ...utils.transformations import logistic_function
@@ -79,6 +80,7 @@ class ForecastingOrchestrator:
         active_logit_ratios: Optional[list] = None,
         backend: str = "var",
         frequency: Optional[str] = None,
+        rate_index: Optional[pd.DatetimeIndex] = None,
     ):
         """
         Initialize the forecasting orchestrator.
@@ -118,6 +120,7 @@ class ForecastingOrchestrator:
         self.window = window
         self.backend_name = backend
         self.frequency = frequency
+        self.rate_index = rate_index
 
         # Use provided active ratios or default to all LOGIT_RATIOS
         self.active_logit_ratios = (
@@ -145,7 +148,21 @@ class ForecastingOrchestrator:
                 f"Original error: {e}"
             )
 
-        self.forecaster: BaseForecaster = forecaster_class(logit_ratios_values)
+        # Give the backend the training dates. A bare array makes Prophet
+        # invent a daily index, so weekly or annual rates are fitted as days.
+        n_rows = len(self.logit_ratios_values)
+        if self.rate_index is not None:
+            training_index = self.rate_index
+        else:
+            training_index = self.data.index[:n_rows]
+        framed = pd.DataFrame(
+            self.logit_ratios_values,
+            index=training_index,
+            columns=list(self.active_logit_ratios),
+        )
+        self.forecaster: BaseForecaster = forecaster_class(framed)
+        if hasattr(self.forecaster, "column_names"):
+            self.forecaster.column_names = list(self.active_logit_ratios)
 
         # State attributes (populated during execution)
         self.forecasted_logit_ratios_tuple_arrays: Optional[Any] = None
@@ -278,7 +295,8 @@ class ForecastingOrchestrator:
         Args:
             steps: Number of forecast periods. If provided, overrides the configured horizon.
             **kwargs: Backend-specific forecast parameters
-                     Common: alpha (significance level for CI, default 0.05)
+                     Common: alpha (significance level for CI; defaults to
+                     the FORECASTER_ALPHA setting, 0.05)
                      Backend-specific: passed to forecast_interval()
 
         Raises:
@@ -297,6 +315,8 @@ class ForecastingOrchestrator:
         """
         if steps is not None:
             self.steps_to_forecast = steps
+
+        kwargs.setdefault("alpha", get_settings().FORECASTER_ALPHA)
 
         self.forecasting_interval = make_forecast_index(
             self.data.index, self.steps_to_forecast, self.frequency
@@ -338,13 +358,29 @@ class ForecastingOrchestrator:
                 index=self.forecasting_interval,
             )
 
-        # Apply inverse logit (logistic function) to transform back to rate space
-        # This gives us the original rates (alpha, beta, gamma, [delta])
-        for logit_ratio in self.active_logit_ratios:
-            # Remove "logit_" prefix to get rate name
-            rate_name = logit_ratio.replace("logit_", "")
-            self.forecasting_box[rate_name] = self.forecasting_box[logit_ratio].apply(
-                logistic_function
+        # Invert the transforms to get the rates (alpha, beta, gamma, [delta]):
+        # logistic for "logit_" columns, exp for "log_" columns
+        for column in self.active_logit_ratios:
+            if column.startswith("log_"):
+                rate_name = column[len("log_") :]
+                self.forecasting_box[rate_name] = np.exp(self.forecasting_box[column])
+            else:
+                rate_name = column.replace("logit_", "")
+                self.forecasting_box[rate_name] = self.forecasting_box[column].apply(
+                    logistic_function
+                )
+
+        # Period-cohort incidence data forecasts gamma only; the rest of the
+        # cohort recovers, so beta = 1 - gamma (levels mirrored)
+        if "beta" not in self.forecasting_box and "gamma" in self.forecasting_box:
+            gamma = self.forecasting_box["gamma"]
+            self.forecasting_box["beta"] = pd.DataFrame(
+                {
+                    "lower": 1 - gamma["upper"],
+                    "point": 1 - gamma["point"],
+                    "upper": 1 - gamma["lower"],
+                },
+                index=gamma.index,
             )
 
     def __repr__(self) -> str:

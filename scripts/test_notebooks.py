@@ -1,189 +1,192 @@
 #!/usr/bin/env python3
 """
-Test all notebooks to ensure they can be executed.
+Execute the example notebooks and report which ones fail.
 
-This script tests notebooks by executing them with nbconvert.
-It identifies which notebooks are expected to fail (e.g., notebook 07
-uses annual + incidence which is incompatible with VAR).
+Usage:
+    python scripts/test_notebooks.py                  # every notebook under examples/
+    python scripts/test_notebooks.py NOTEBOOK [...]   # only the given notebooks
+    python scripts/test_notebooks.py --timeout 300    # seconds allowed per cell
+
+The notebooks are found by searching examples/, so a new or renamed notebook
+is tested without editing this script. Each notebook runs in its own folder,
+as Jupyter runs it, on a kernel of the Python interpreter that runs this
+script. The notebooks run in a temporary copy of examples/, so the files they
+write do not change the repository. A notebook that fails only because an optional forecasting backend is
+not installed (Prophet, pmdarima) is reported as skipped, not failed.
+
+Exit status: 1 if any notebook fails, 0 otherwise.
 """
-import subprocess
+import argparse
+import re
+import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import List, Optional, Tuple
 
-# Define notebooks and their expected status
-NOTEBOOKS: Dict[str, Dict] = {
-    "01_sird_basic_workflow.ipynb": {
-        "expected": "pass",
-        "description": "Basic SIRD workflow with cumulative mode"
-    },
-    "02_sirdv_vaccination_analysis.ipynb": {
-        "expected": "pass",
-        "description": "SIRDV with vaccination compartment"
-    },
-    "03_global_covid19_forecasting.ipynb": {
-        "expected": "pass",
-        "description": "COVID-19 global forecasting (daily cumulative)"
-    },
-    "04_parallel_simulations.ipynb": {
-        "expected": "pass",
-        "description": "Parallel simulation demonstrations"
-    },
-    "05_multi_backend_comparison.ipynb": {
-        "expected": "skip",
-        "description": "Multi-backend comparison (future feature)"
-    },
-    "06_annual_measles_workaround.ipynb": {
-        "expected": "pass",
-        "description": "Annual measles with monthly workaround"
-    },
-    "07_incidence_mode_measles.ipynb": {
-        "expected": "fail",
-        "description": "Annual + incidence mode (known limitation)",
-        "expected_error": "LinAlgError"
-    },
-}
+import nbformat
+from jupyter_client.kernelspec import KernelSpec
+from jupyter_client.manager import KernelManager
+from nbclient import NotebookClient
+from nbclient.exceptions import CellExecutionError, CellTimeoutError
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLES_DIR = REPO_ROOT / "examples"
+
+# Modules of the optional extras (pip install "dynasir[all]")
+OPTIONAL_MODULES = {"prophet", "pmdarima"}
+
+MISSING_MODULE = re.compile(r"No module named '([\w.]+)'")
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+ERROR_TAIL_LINES = 30
 
 
-def test_notebook(notebook_path: Path) -> Tuple[bool, str]:
+def find_notebooks() -> List[Path]:
+    """Return every notebook under examples/, checkpoints excluded."""
+    return sorted(
+        path
+        for path in EXAMPLES_DIR.rglob("*.ipynb")
+        if ".ipynb_checkpoints" not in path.parts
+    )
+
+
+def this_python_kernel_manager() -> KernelManager:
+    """Kernel manager that starts its kernel with this script's interpreter.
+
+    The installed "python3" kernel spec can point to another environment;
+    building the spec from sys.executable avoids testing the wrong install.
     """
-    Test a notebook by executing it with jupyter nbconvert.
+    manager = KernelManager()
+    manager._kernel_spec = KernelSpec(
+        argv=[sys.executable, "-m", "ipykernel_launcher", "-f", "{connection_file}"],
+        display_name=f"Python ({sys.executable})",
+        language="python",
+    )
+    return manager
 
-    Args:
-        notebook_path: Path to the notebook
+
+def missing_optional_module(error_text: str) -> Optional[str]:
+    """Return the optional module whose absence caused the error, if any."""
+    match = MISSING_MODULE.search(error_text)
+    if match and match.group(1).split(".")[0] in OPTIONAL_MODULES:
+        return match.group(1)
+    return None
+
+
+def run_notebook(path: Path, timeout: int) -> Tuple[str, str]:
+    """Execute one notebook.
 
     Returns:
-        Tuple of (success, error_message)
+        (status, detail): status is "passed", "skipped" or "failed"; detail
+        explains a skip or holds the end of the error output.
     """
     try:
-        result = subprocess.run(
-            [
-                "jupyter", "nbconvert",
-                "--to", "notebook",
-                "--execute",
-                "--output", "/tmp/test_output.ipynb",
-                str(notebook_path)
-            ],
-            capture_output=True,
-            text=True,
-            timeout=300  # 5 minute timeout
+        notebook = nbformat.read(path, as_version=4)
+    except Exception as error:  # invalid JSON or notebook schema
+        return "failed", f"cannot read the notebook file: {error}"
+
+    manager = this_python_kernel_manager()
+    client = NotebookClient(
+        notebook,
+        km=manager,
+        timeout=timeout,
+        resources={"metadata": {"path": str(path.parent)}},
+    )
+    try:
+        client.execute()
+    except CellTimeoutError:
+        return "failed", f"a cell ran longer than {timeout} seconds"
+    except CellExecutionError as error:
+        text = ANSI_ESCAPE.sub("", str(error))
+        module = missing_optional_module(text)
+        if module:
+            return "skipped", f"optional module '{module}' is not installed"
+        return "failed", "\n".join(text.splitlines()[-ERROR_TAIL_LINES:])
+    except Exception as error:  # kernel failed to start or died
+        return "failed", f"{type(error).__name__}: {error}"
+    finally:
+        # The client does not stop a kernel manager it was given
+        if manager.has_kernel:
+            manager.shutdown_kernel(now=True)
+    return "passed", ""
+
+
+def run_notebook_and_report(
+    path: Path, work_copy: Path, timeout: int, results: dict
+) -> None:
+    """Run one notebook, from the copy of examples/ when it lies there."""
+    name = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path
+    if path.is_relative_to(EXAMPLES_DIR):
+        path = work_copy / path.relative_to(EXAMPLES_DIR)
+
+    print(f"{name} ...", end=" ", flush=True)
+    started = time.perf_counter()
+    status, detail = run_notebook(path, timeout)
+    elapsed = time.perf_counter() - started
+
+    print(f"{status.upper()} ({elapsed:.1f} s)")
+    if detail:
+        print("\n".join(f"    {line}" for line in detail.splitlines()))
+    results[status].append((name, detail))
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Execute the example notebooks and report failures."
+    )
+    parser.add_argument(
+        "notebooks",
+        nargs="*",
+        type=Path,
+        help="notebooks to run (default: every notebook under examples/)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        help="seconds allowed per cell (default: 600)",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    arguments = parse_arguments()
+    notebooks = [path.resolve() for path in arguments.notebooks] or find_notebooks()
+
+    missing = [path for path in notebooks if not path.is_file()]
+    if missing:
+        for path in missing:
+            print(f"Notebook not found: {path}")
+        return 1
+    if not notebooks:
+        print(f"No notebooks found under {EXAMPLES_DIR}")
+        return 1
+
+    print(f"Running {len(notebooks)} notebooks with {sys.executable}\n")
+    results = {"passed": [], "skipped": [], "failed": []}
+
+    with tempfile.TemporaryDirectory(prefix="dynasir-notebooks-") as scratch:
+        work_copy = Path(scratch) / EXAMPLES_DIR.name
+        shutil.copytree(
+            EXAMPLES_DIR, work_copy, ignore=shutil.ignore_patterns(".ipynb_checkpoints")
         )
+        for path in notebooks:
+            run_notebook_and_report(path, work_copy, arguments.timeout, results)
 
-        if result.returncode == 0:
-            return True, ""
-        else:
-            return False, result.stderr
+    print("\n" + "=" * 60)
+    print(
+        f"Passed: {len(results['passed'])}   "
+        f"Skipped: {len(results['skipped'])}   "
+        f"Failed: {len(results['failed'])}"
+    )
+    for name, detail in results["skipped"]:
+        print(f"  skipped  {name}: {detail}")
+    for name, _ in results["failed"]:
+        print(f"  failed   {name}")
 
-    except subprocess.TimeoutExpired:
-        return False, "Execution timeout (>5 minutes)"
-    except Exception as e:
-        return False, str(e)
-
-
-def main():
-    """Run all notebook tests."""
-    notebooks_dir = Path(__file__).parent.parent / "examples" / "notebooks"
-
-    if not notebooks_dir.exists():
-        print(f"❌ Notebooks directory not found: {notebooks_dir}")
-        sys.exit(1)
-
-    print("=" * 80)
-    print("NOTEBOOK TESTING SUITE")
-    print("=" * 80)
-    print()
-
-    results = {
-        "passed": [],
-        "failed": [],
-        "expected_failures": [],
-        "skipped": [],
-        "unexpected": []
-    }
-
-    for notebook_name, info in NOTEBOOKS.items():
-        notebook_path = notebooks_dir / notebook_name
-
-        if not notebook_path.exists():
-            print(f"⚠️  SKIP: {notebook_name} (file not found)")
-            results["skipped"].append(notebook_name)
-            continue
-
-        expected = info["expected"]
-        description = info["description"]
-
-        print(f"\nTesting: {notebook_name}")
-        print(f"  Description: {description}")
-        print(f"  Expected: {expected}")
-        print(f"  Running...", end=" ", flush=True)
-
-        if expected == "skip":
-            print("SKIPPED (future feature)")
-            results["skipped"].append(notebook_name)
-            continue
-
-        success, error_msg = test_notebook(notebook_path)
-
-        if success:
-            if expected == "pass":
-                print("✅ PASSED")
-                results["passed"].append(notebook_name)
-            else:
-                print("❌ UNEXPECTED PASS (expected to fail)")
-                results["unexpected"].append(notebook_name)
-        else:
-            if expected == "fail":
-                expected_error = info.get("expected_error", "")
-                if expected_error and expected_error in error_msg:
-                    print(f"✅ EXPECTED FAILURE ({expected_error})")
-                    results["expected_failures"].append(notebook_name)
-                else:
-                    print(f"⚠️  FAILED (but expected)")
-                    print(f"     Error: {error_msg[:200]}")
-                    results["expected_failures"].append(notebook_name)
-            else:
-                print("❌ FAILED (unexpected)")
-                print(f"     Error: {error_msg[:200]}")
-                results["failed"].append(notebook_name)
-
-    # Print summary
-    print()
-    print("=" * 80)
-    print("SUMMARY")
-    print("=" * 80)
-    print()
-    print(f"✅ Passed: {len(results['passed'])}")
-    for nb in results['passed']:
-        print(f"   - {nb}")
-
-    print(f"\n✅ Expected failures: {len(results['expected_failures'])}")
-    for nb in results['expected_failures']:
-        print(f"   - {nb} ({NOTEBOOKS[nb]['description']})")
-
-    print(f"\n⚠️  Skipped: {len(results['skipped'])}")
-    for nb in results['skipped']:
-        print(f"   - {nb}")
-
-    if results['failed']:
-        print(f"\n❌ Unexpected failures: {len(results['failed'])}")
-        for nb in results['failed']:
-            print(f"   - {nb}")
-
-    if results['unexpected']:
-        print(f"\n❌ Unexpected passes: {len(results['unexpected'])}")
-        for nb in results['unexpected']:
-            print(f"   - {nb}")
-
-    print()
-
-    # Exit with appropriate code
-    if results['failed'] or results['unexpected']:
-        print("❌ TESTS FAILED: Some notebooks behaved unexpectedly")
-        sys.exit(1)
-    else:
-        print("✅ ALL TESTS PASSED: Notebooks behave as expected")
-        sys.exit(0)
+    return 1 if results["failed"] else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -6,11 +6,16 @@ RATIOS = ["alpha", "beta", "gamma", "delta"]
 LOGIT_RATIOS = ["logit_alpha", "logit_beta", "logit_gamma", "logit_delta"]
 FORECASTING_LEVELS = ["lower", "point", "upper"]
 COMPARTMENTS = ["A", "C", "S", "I", "R", "D", "V"]
+# Active-infection stock in incidence mode, where I is period incidence
+ACTIVE_INFECTIONS = "I_active"
+# Compartments reported in results (COMPARTMENTS plus the incidence-mode stock)
+RESULT_COMPARTMENTS = ["A", "C", "S", "I", ACTIVE_INFECTIONS, "R", "D", "V"]
 COMPARTMENT_LABELS = {
     "A": "Active",
     "C": "Confirmed",
     "S": "Susceptible",
     "I": "Infected",
+    ACTIVE_INFECTIONS: "Currently infected",
     "R": "Recovered",
     "D": "Deaths",
     "V": "Vaccinated",
@@ -32,6 +37,7 @@ METHOD_COLORS = {
 # --- Multi-Frequency Support (v0.8.0+) ---
 FREQUENCY_ALIASES = {
     "D": "daily",
+    "B": "business day",
     "W": "weekly",
     "M": "monthly",
     "Y": "annual",
@@ -42,7 +48,7 @@ FREQUENCY_ALIASES = {
     "annual": "Y",
 }
 
-SUPPORTED_FREQUENCIES = ["D", "W", "M", "Y", "A"]
+SUPPORTED_FREQUENCIES = ["D", "B", "W", "M", "Y", "A"]
 
 DEFAULT_FREQUENCY = "D"
 
@@ -53,6 +59,7 @@ MODERN_FREQUENCY_ALIASES = {
     "A": "YE",  # Annual (year-end)
     "M": "ME",  # Month-end
     "W": "W",  # Weekly (no change)
+    "B": "B",  # Business day (no change)
     "D": "D",  # Daily (no change)
 }
 

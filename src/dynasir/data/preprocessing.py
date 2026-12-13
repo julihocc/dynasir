@@ -21,15 +21,17 @@ def _get_effective_window(window: int, frequency: str) -> int:
 
     Args:
         window: Requested window size
-        frequency: Data frequency ('D', 'W', 'ME', 'YE')
+        frequency: Data frequency ('D', 'W', 'ME', 'QE', 'YE')
 
     Returns:
         Effective window size capped for frequency
     """
-    if frequency in ("D", "W"):
-        return window  # Use requested window for dense frequencies
+    if frequency == "W":  # Weekly
+        return min(window, 3)  # Cap at 3 weeks; 7 weeks blunts and delays peaks
     elif frequency == "ME":  # Monthly
         return min(window, 2)  # Cap at 2 months
+    elif frequency == "QE":  # Quarterly
+        return min(window, 2)  # Cap at 2 quarters
     elif frequency == "YE":  # Annual
         return 1  # No smoothing for annual (only 1 observation per year)
     else:
@@ -43,8 +45,9 @@ def preprocess_data(
     Preprocess raw data by applying rolling window smoothing and conditional reindexing.
 
     Behavior is frequency-aware:
-    - Daily/Weekly: Applies rolling window smoothing and reindexes to daily (current behavior)
-    - Monthly/Annual: Applies minimal smoothing and keeps native frequency (no reindexing)
+    - Daily: Applies rolling window smoothing and reindexes to a complete daily range
+    - Weekly, monthly, and annual: Applies frequency-adjusted smoothing and keeps
+      the native index (no expansion to daily)
 
     Args:
         data: Raw input DataFrame with DatetimeIndex
@@ -53,15 +56,20 @@ def preprocess_data(
                 - Daily/Weekly: uses provided window
                 - Monthly: min(window, 2)
                 - Annual: min(window, 1) - effectively no smoothing
-        frequency: Data frequency ('D', 'W', 'ME', 'YE'). If None, attempts auto-detection.
-                  Controls whether data is reindexed to daily or kept in native frequency.
+        frequency: Data frequency ('D', 'W', 'ME', 'QE', 'YE'). If None, attempts auto-detection.
+                  Daily data is reindexed to a complete daily range. Every other
+                  frequency keeps its native index.
 
     Returns:
-        Preprocessed DataFrame with native frequency preserved (or reindexed to daily for D/W)
+        Preprocessed DataFrame. Daily data is reindexed to a complete daily
+        range. Other frequencies keep their native index.
 
     Examples:
         >>> # Daily data: normal smoothing and daily reindexing
         >>> daily_processed = preprocess_data(daily_data, window=7, frequency='D')
+
+        >>> # Weekly data: smoothing in weeks, NO expansion to daily
+        >>> weekly_processed = preprocess_data(weekly_data, window=1, frequency='W')
 
         >>> # Annual data: minimal smoothing, NO reindexing
         >>> annual_processed = preprocess_data(annual_data, window=7, frequency='YE')
@@ -86,11 +94,12 @@ def preprocess_data(
         smoothed_data = data.copy()
 
     # Conditional reindexing based on frequency
-    if frequency in ("D", "W"):
-        # Daily/Weekly: Reindex to daily (backward compatible)
+    if frequency == "D":
+        # Daily: fill gaps on a complete daily range
         reindexed_data = reindex_data(smoothed_data, freq="D", warn_on_mismatch=True)
     else:
-        # Monthly/Annual: Skip reindexing, keep native frequency
+        # Weekly and sparser frequencies: keep the native index. Expanding
+        # weekly counts onto daily rows repeats each count about seven times.
         logging.info(f"Preserving native {frequency} frequency (skipping reindexing)")
         reindexed_data = smoothed_data.ffill()
 
@@ -100,12 +109,48 @@ def preprocess_data(
     return reindexed_data
 
 
+def _period_family(freq: str) -> str:
+    """Group pandas frequency aliases that share a period but not an anchor."""
+    code = str(freq).upper()
+    if code.startswith("Q"):
+        return "Q"
+    if code.startswith(("ME", "MS", "M", "SME", "SMS", "CBM", "BME", "BMS")):
+        return "M"
+    if code.startswith(("YE", "YS", "Y", "A", "BA", "BY")):
+        return "Y"
+    if code.startswith("W"):
+        return "W"
+    if code.startswith("B") or code == "C":
+        return "B"
+    if code.startswith("D"):
+        return "D"
+    return code
+
+
+def _anchor_freq(index, freq: str) -> str:
+    """Keep the index anchor when the requested frequency is the same period.
+
+    The quarterly handler code is ``QE``, but a quarter-start index must not
+    be moved onto quarter-end dates. The same applies to month-start and
+    year-start series.
+    """
+    if not isinstance(index, pd.DatetimeIndex) or len(index) < 2:
+        return freq
+    freqstr = index.freqstr
+    if not freqstr:
+        freqstr = pd.infer_freq(index)
+    if freqstr and _period_family(freqstr) == _period_family(freq):
+        return str(freqstr)
+    return freq
+
+
 def reindex_data(
     data: pd.DataFrame,
     start: Optional[str] = None,
     stop: Optional[str] = None,
     freq: Optional[str] = None,
     warn_on_mismatch: bool = True,
+    fill: bool = True,
 ) -> pd.DataFrame:
     """
     Reindex DataFrame to a consistent date range and forward fill missing values.
@@ -117,6 +162,9 @@ def reindex_data(
         freq: Target frequency ('D', 'W', 'M', 'Y'). Defaults to 'D' for
             backward compatibility.
         warn_on_mismatch: If True, warn when source and target frequencies differ
+        fill: If True, forward-fill values onto inserted periods. Incidence
+            data should pass False so a missing period is not a copy of the
+            previous period's cases.
 
     Returns:
         Reindexed DataFrame
@@ -180,16 +228,29 @@ def reindex_data(
         logging.debug(
             f"Reindex data from {start_date} to {stop_date} with freq={freq}, shape: {data.shape}"
         )
+        freq = _anchor_freq(data.index, freq)
         reindex = pd.date_range(start=start_date, end=stop_date, freq=freq)
         reindexed_data = data.reindex(reindex)
     except Exception as e:
         raise Exception(f"Could not reindex data: {e}")
 
-    try:
-        # Use forward fill for missing values
-        reindexed_data = reindexed_data.ffill()
-    except Exception as e:
-        raise Exception(f"Could not fill missing values: {e}")
+    inserted = reindexed_data.index.difference(data.index)
+    if fill:
+        try:
+            # Use forward fill for missing values
+            reindexed_data = reindexed_data.ffill()
+        except Exception as e:
+            raise Exception(f"Could not fill missing values: {e}")
+    elif len(inserted):
+        shown = ", ".join(ts.strftime("%Y-%m-%d") for ts in inserted[:10])
+        more = f" and {len(inserted) - 10} more" if len(inserted) > 10 else ""
+        warnings.warn(
+            f"Inserted {len(inserted)} missing period(s) ({shown}{more}) "
+            "and left them undefined. Repeating the previous period's value "
+            "would copy incident cases into a period that was not reported.",
+            UserWarning,
+            stacklevel=3,
+        )
 
     return reindexed_data
 
@@ -245,6 +306,8 @@ def detect_frequency(data: pd.DataFrame) -> str:
         return "W"
     elif median_diff <= pd.Timedelta(days=45):
         return "M"
+    elif pd.Timedelta(days=80) <= median_diff <= pd.Timedelta(days=100):
+        return "QE"
     elif median_diff >= pd.Timedelta(days=300):
         return "Y"
     else:

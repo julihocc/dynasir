@@ -5,6 +5,80 @@ All notable changes to the dynasir project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.1.0] - 2026-12-13
+
+### Summary
+
+Adds `ConstrainedSIRDModel` and `dynasir.analysis.intervals`, the forecasting configuration and interval tools evaluated in the DynaSIR manuscript (julihocc/dynasir-paper#17), and collects the fixes made since 1.0.0. The new modules are additive; the changes to `Model` listed under Changed and Fixed come from the issues they cite.
+
+### Added
+
+- `ConstrainedSIRDModel` (`dynasir.models.constrained`), the forecasting configuration evaluated in the DynaSIR manuscript, backported from the companion code (`julihocc/dynasir-companion-code`). The removal rates use the stick-breaking map `rho = beta + gamma`, `omega = gamma / rho`, forecast as `logit(rho)` and `logit(omega)`, so every forecast satisfies `beta > 0`, `gamma > 0` and `beta + gamma < 1`; alpha is forecast as `log(alpha)`. Stage 1 removes reconstruction residue, leaves unobserved rates missing (including cohort-exit rows, where the reconstruction forces `beta + gamma >= 1`), and rejects an origin with no active infection. The forward recursion keeps compartments non-negative and conserves the population. `simulate()` draws VAR Monte Carlo paths with Gaussian innovations of the latent process and checks that the zero-noise path equals the point forecast; `PredictivePaths.quantiles()` gives predictive bands of incident new cases and deaths. The recovery warm-up (the first `recovery_lag` rows, where `C(t - L)` is not observed) is counted on the smoothed series, so a series that starts in the middle of an epidemic does not fit rows with `R = 0`; a series that is too short after smoothing raises `ValueError`. Settings that are not whole numbers, dates that are not strictly increasing, an origin off the frequency's anchor, non-finite latent rows, and a fit frame too short for a VAR with residual degrees of freedom raise `ValueError` with the reason (the lag bound is at most `(n - k - 1) // (k + 1)` for `n` rows and `k` free columns); a weekly window above 3 with an anchored code such as `W-SUN` warns that it is capped. On the manuscript's global benchmark and country and influenza panel the library reproduces the companion forecasts and Monte Carlo paths bit for bit, once the companion code also counts the warm-up on smoothed rows (julihocc/dynasir-companion-code#15). `Model` is unchanged.
+- `dynasir.analysis.intervals`: finite-sample conformal quantile, split-conformal and conformalized quantile regression intervals on the `log(1 + y)` scale, a causal calibration mask (only forecasts whose target date is at or before the origin; time-zone-aware dates are accepted), nesting of central intervals, the interval (Winkler) score, the weighted interval score, and empirical coverage. Missing scores or observations, calibration arrays of different lengths and a miscoverage level outside (0, 1) raise `ValueError` instead of giving a wrong rank or a silent miss.
+- User guide page `docs/user-guide/constrained-forecasting.md` with the definitions, examples and limitations.
+
+- `DataContainer` warns when periods with zero incident cases make rates undefined, listing the dates and how many rate values were carried forward from the previous period. Previously these were filled and clipped silently. The new `incidence_offset` argument adds a constant (for example 1) to the case counts inside the rate formulas so the rates stay defined; compartments are unchanged (#167).
+- `DataContainer` now runs the frequency handler's checks (for example at least 10 annual observations) and warns when they fail, and warns when a requested `window` is not used for the frequency (annual data uses no smoothing, monthly at most 2) (#169).
+
+### Changed
+
+- `evaluate_forecast` reports sMAPE with the standard formula, `200 * mean(|a - f| / (|a| + |f|))`, on a 0-200 scale; points where both values are zero count as zero error. The previous formula had no factor of 2 and no absolute values in the denominator (#171).
+
+- **Incidence data with a recovery lag of at most one period (annual and monthly) is modelled as period cohorts** (#162, #163, #166). The cases of period t are the infectious group for the step to t+1, and all of them leave I by then. This is a behaviour change for annual and monthly incidence models:
+  - `alpha_t = A_t * I_(t+1) / (I_t * S_t)`: new cases next period per case, scaled by the susceptible share. It was `1 + I/S` and clipped to a constant. It can exceed 1, so it is forecast as `log_alpha` (no `logit_alpha` column).
+  - `gamma_t` is the share of the next cohort that dies (`dD/dC`), and `beta = 1 - gamma` is derived, not forecast (no `logit_beta` column). Its levels mirror gamma's.
+  - `R = C - I - D`, and `calculate_R0()` equals alpha, which is close to the growth ratio `I_(t+1)/I_t`: R0 > 1 now precedes rises. With annual counts this is a ratio between successive years, not a per-generation reproduction number.
+  - The simulation reports period incidence in `results["I"]`, comparable with the input `I`. Beta does not enter the cohort simulation, so the beta level in a scenario name does not change its result, and `forecast_R0()` returns alpha for every scenario.
+  - In incidence mode at every frequency, `dC` is now a forward difference (`I_(t+1)`), as in cumulative mode. Lags above one period (daily and weekly incidence) keep the earlier approximation (#178).
+- The rate in row t describes the step from t to t+1. `Model` therefore fits the rates of every training date except the last (whose step leaves the training window), forecast rate i drives forecast step i, and `calculate_R0()` excludes the last training date. A forecast rate labelled with date d is the rate of the step ending at d.
+
+- `run_simulations()` now runs sequentially by default (`PARALLEL_SIMULATIONS` defaults to `False`). Each scenario takes milliseconds, and starting worker processes made the default call about 200 times slower on Windows (about 5 s instead of 0.02 s for 27 SIRD scenarios). Set `PARALLEL_SIMULATIONS=true` or pass `n_jobs>1` to use a process pool (#160).
+
+### Fixed
+
+- The example notebook `examples/scenario_analysis_measles.ipynb` is valid notebook JSON again: the LaTeX `\beta` and `\epsilon` in its first cell were unescaped, so Jupyter could not open it.
+- The example notebook `examples/validation_usa_measles.ipynb` runs from `examples/` as well as from the repository root. It looked for its data at a path relative to the root only, so the data never loaded. Its preprocessing now keeps only the case counts for 1980-2020 on a yearly datetime index, and the plot cell calls `visualize_results("I")` instead of passing the result object.
+- `scripts/test_notebooks.py` finds every notebook under `examples/` instead of using a fixed list. The old list named notebooks that had been renamed, so it ran only 01 to 04 and skipped the rest silently. It now runs each notebook on a kernel of the interpreter that runs the script, inside a temporary copy of `examples/` so outputs do not change the repository, shows the end of each error, and reports a notebook as skipped only when Prophet or pmdarima is missing.
+- In incidence mode the column `I` stays the period's new cases. The infectious stock used by the rates and the simulation is `I_active`: equal to `I` for a one-period cohort, and the cases of the last recovery-lag periods otherwise. Simulated `results["I"]` remains period incidence, `results["I_active"]` is the simulated stock, and simulated `C` grows by the period's new cases. The stock is computed as in cumulative mode, so `C = I_active + R + D` holds in every row, and cumulative-mode `results["I"]` is the active stock again (#178).
+- Quarterly data is detected as quarterly (`QE`), with a recovery lag of 14/91 and a four-lag default. It was labelled annual because a quarter is about 91 days (#186). A quarter-start index stays on its quarter-start dates instead of being moved onto quarter-end.
+- A missing period in incidence data is left undefined and reported, instead of being filled with the previous period's cases. Cumulative series still carry the last value forward (#187).
+- The Prophet backend receives the training dates and forecasts on that frequency. It no longer builds a synthetic daily index for weekly, monthly, quarterly, or annual rates (#188).
+- Rates from the recovery-lag warm-up are left out of model fitting when the lag is longer than one period. Those first rows have no lagged cumulative cases yet, so beta collapses and R0 is extreme. A lag of at most one period, including annual and monthly cohorts, is unchanged (#184).
+- Incidence alpha is forecast as `log_alpha` whenever it can exceed 1, including weekly data. `log_alpha` no longer means period-cohort semantics: that flag stays on the container, and weekly series still forecast `logit_beta` (#185).
+- Weekly data stays on its weekly index. `preprocess_data` no longer reindexes `frequency="W"` to daily, which repeated each weekly count on seven rows, inflated cumulative incidence about seven times, and applied the two-week recovery lag to daily rows (#177).
+- Frequency detection maps the pandas base code, so weeks anchored on any weekday are weekly. `W-MON` was read as monthly and `W-SAT` as annual. `aggregate_forecast` compares base codes too, so `W-MON` results aggregated to `W` stay on Mondays instead of moving to Sundays. Weekly smoothing is capped at 3 weeks (#177).
+- `run_simulations()` no longer crashes with `BrokenProcessPool` when the process pool breaks, for example in a Windows or macOS script without an `if __name__ == "__main__":` guard. It logs a warning that explains the cause and reruns the simulations sequentially (#160).
+- Legacy `dynasir.epydemics.Model` initialises again, and its results no longer fail on the SIRDV rate and compartment (#173).
+- `evaluate_forecast` works with read-only arrays (#173).
+- The VAR backend no longer swaps the `lower` and `point` forecast levels. statsmodels returns `(point, lower, upper)`, which was read as `(lower, point, upper)`, so every "point" scenario was driven by the lower bound. The legacy `dynasir.epydemics.Model` read the same tuple as one rate per element and now builds each rate's levels correctly (#175).
+- Constant rate columns (for example gamma when all deaths are zero) no longer make VAR fitting fail with a bare `LinAlgError`. They are left out of the model, held at their constant value at every forecast level, and named in a warning that suggests the likely input cause. With one varying column the backend fits a univariate AutoReg model, and with none it repeats the constants. The `trend='n'` workaround is removed, and VAR(0) fits can now be forecast (#168).
+- `Model(stop=...)` no longer uses data after `stop`. Rates use forward differences, so the last training rate came from the first forecast period; the model now rebuilds the features from the raw data up to `stop` (`DataContainer.up_to`) (#164).
+- The first forecast step uses the first forecast rate. It used the last historical rate, so all scenarios coincided at step 1, and the last forecast rate was never used (#165).
+- The result cache key includes `mode` and `importation_rate`.
+- `evaluate_forecast` computes MAPE over the non-zero actual values and warns how many were skipped; it returns NaN when all actual values are zero, instead of an infinite or NaN value (#171).
+- The `FORECASTER_ALPHA` setting is now the default interval level for `Model.forecast()`; an explicit `alpha=` still takes precedence (#170).
+
+### Documentation
+
+- Clarify that annual incidence support does not guarantee forecast skill on
+  short series, document the flat-median warning, and add guidance for
+  validation and importation assumptions (#161).
+- Update the `AnnualFrequencyHandler` docstring, the `get_frequency_handler`
+  example (the annual recovery lag is 14/365, not 1), the known-limitations
+  page and the user guide's annual section to describe current behaviour:
+  period-cohort rates, zero-case periods and `incidence_offset`, widening
+  scenario ranges, and the open incidence approximation for recovery lags
+  above one period (#178). The guide no longer recommends `window=3` for
+  annual data, which is not smoothed.
+
+## [1.0.1] - 2026-06-28
+
+### Notes
+
+- Archival release that minted the Zenodo DOI for the Scientific Reports submission. No code changes from 1.0.0 (the package version stayed 1.0.0).
+
 ## [1.0.0] - 2026-01-13
 
 ### Summary

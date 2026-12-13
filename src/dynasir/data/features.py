@@ -6,29 +6,101 @@ and applying transformations (like logit) to prepare data for modeling.
 """
 
 import logging
-from typing import Union
+from typing import Optional, Union
 
 import pandas as pd
 
 from dynasir.core.config import get_settings
 
 # Import constants from the core module
-from ..core.constants import LOGIT_RATIOS, RATIOS
+from ..core.constants import ACTIVE_INFECTIONS, LOGIT_RATIOS, RATIOS
+
+# Log-transformed infection rate used in cohort mode (alpha can exceed 1)
+LOG_ALPHA = "log_alpha"
 
 
-def prepare_for_logit_function(data: pd.DataFrame) -> pd.DataFrame:
+def uses_cohort_semantics(mode: str, recovery_lag: float) -> bool:
+    """
+    Return True when incidence data is modelled as period cohorts.
+
+    In incidence mode with a recovery lag of at most one period (annual data,
+    14/365, and monthly data, 14/30), the cases of period t are the infectious
+    cohort for the step from t to t+1, and that cohort is removed by t+1.
+    The infection rate is then new cases in t+1 per case in t (scaled by the
+    susceptible share), which can exceed 1, so it is modelled on the log scale.
+
+    Args:
+        mode: 'cumulative' or 'incidence'
+        recovery_lag: Recovery lag in periods
+
+    Returns:
+        True for incidence data with recovery_lag <= 1
+    """
+    return mode == "incidence" and recovery_lag is not None and recovery_lag <= 1
+
+
+def uses_log_alpha(mode: str) -> bool:
+    """Return True when alpha is a growth ratio that can exceed 1.
+
+    Every incidence series uses that form. Cumulative series keep alpha inside
+    (0, 1) and forecast its logit. This is independent of period-cohort
+    semantics: a weekly stock can produce alpha > 1 without the whole stock
+    leaving in one period.
+    """
+    return mode == "incidence"
+
+
+def get_forecast_columns(columns, cohort: Optional[bool] = None) -> list:
+    """
+    Return the transformed rate columns that a forecaster should model.
+
+    ``log_alpha`` means alpha is forecast on the log scale. It does not by
+    itself mean period-cohort semantics. Cohort data omits ``logit_beta``
+    because beta = 1 - gamma. Other series that use ``log_alpha`` still
+    forecast ``logit_beta``.
+
+    Args:
+        columns: Column names of a feature-engineered DataFrame
+        cohort: Period-cohort incidence. When omitted, inferred as
+            ``log_alpha`` present and ``logit_beta`` absent.
+
+    Returns:
+        List of column names in forecasting order
+    """
+    columns = list(columns)
+    if cohort is None:
+        cohort = LOG_ALPHA in columns and "logit_beta" not in columns
+    if LOG_ALPHA in columns:
+        names = [LOG_ALPHA]
+        if not cohort:
+            names.append("logit_beta")
+        names.extend(["logit_gamma", "logit_delta"])
+    else:
+        names = list(LOGIT_RATIOS)
+    return [name for name in names if name in columns]
+
+
+def prepare_for_logit_function(
+    data: pd.DataFrame, cohort: bool = False, log_alpha: bool = False
+) -> pd.DataFrame:
     """
     Prepare rate data for logit transformation by ensuring values are in (0,1).
 
     Args:
         data: DataFrame containing rate columns
+        cohort: Kept for callers that have not passed ``log_alpha``. Alpha is
+            only bounded below when it is log-transformed.
+        log_alpha: If True, alpha can exceed 1 and is only bounded below.
 
     Returns:
-        DataFrame with rates bounded between 0 and 1
+        DataFrame with rates bounded between 0 and 1 (alpha bounded below
+        only when it is log-transformed)
     """
     data = data.copy()
+    unbounded_alpha = cohort or log_alpha
 
     # Ensure rates are within (0,1) bounds for logit transformation
+    epsilon = 1e-10
     for ratio in RATIOS:
         if ratio in data.columns:
             # Replace NaN and infinite values
@@ -36,9 +108,11 @@ def prepare_for_logit_function(data: pd.DataFrame) -> pd.DataFrame:
                 [float("inf"), -float("inf")], float("nan")
             )
 
-            # Bound values between small epsilon and (1-epsilon)
-            epsilon = 1e-10
-            data[ratio] = data[ratio].clip(lower=epsilon, upper=1 - epsilon)
+            if unbounded_alpha and ratio == "alpha":
+                data[ratio] = data[ratio].clip(lower=epsilon)
+            else:
+                # Bound values between small epsilon and (1-epsilon)
+                data[ratio] = data[ratio].clip(lower=epsilon, upper=1 - epsilon)
 
     return data
 
@@ -73,21 +147,37 @@ def logistic_function(x: Union[float, pd.Series]) -> Union[float, pd.Series]:
     return 1 / (1 + np.exp(-x))
 
 
-def add_logit_ratios(data: pd.DataFrame) -> pd.DataFrame:
+def add_logit_ratios(
+    data: pd.DataFrame, cohort: bool = False, log_alpha: bool = False
+) -> pd.DataFrame:
     """
     Add logit-transformed ratio columns to the DataFrame.
 
     Args:
         data: DataFrame containing rate columns
+        cohort: If True, add ``log_alpha`` instead of ``logit_alpha`` and no
+            ``logit_beta`` (beta is derived as 1 - gamma)
+        log_alpha: If True, and this is not cohort data, add ``log_alpha``
+            instead of ``logit_alpha`` and still add ``logit_beta``.
 
     Returns:
         DataFrame with additional logit rate columns
     """
+    import numpy as np
+
     data = data.copy()
+    use_log_alpha = cohort or log_alpha
+
+    if use_log_alpha and "alpha" in data.columns:
+        data[LOG_ALPHA] = np.log(data["alpha"])
 
     # Add logit transformations for each ratio
     ratio_pairs = list(zip(RATIOS, LOGIT_RATIOS))
     for ratio, logit_ratio in ratio_pairs:
+        if cohort and ratio in ("alpha", "beta"):
+            continue
+        if use_log_alpha and ratio == "alpha":
+            continue
         if ratio in data.columns:
             try:
                 data[logit_ratio] = logit_function(data[ratio])
@@ -99,7 +189,10 @@ def add_logit_ratios(data: pd.DataFrame) -> pd.DataFrame:
 
 
 def feature_engineering(
-    data: pd.DataFrame, mode: str = "cumulative", handler=None
+    data: pd.DataFrame,
+    mode: str = "cumulative",
+    handler=None,
+    incidence_offset: float = 0.0,
 ) -> pd.DataFrame:
     """
     Perform feature engineering to create SIRD/SIRDV compartments and rate calculations.
@@ -119,6 +212,9 @@ def feature_engineering(
         handler: FrequencyHandler instance for frequency-specific parameters
                 (default: None - uses daily defaults). When provided, uses
                 handler.get_recovery_lag() instead of settings.RECOVERY_LAG.
+        incidence_offset: Constant added to case counts (I and next-period
+                cases dC) inside the rate formulas in incidence mode, so that
+                zero-case periods give defined rates (default 0)
 
     Returns:
         DataFrame with full feature set for epidemiological modeling
@@ -154,6 +250,14 @@ def feature_engineering(
         recovery_lag = settings.RECOVERY_LAG
         logging.debug(f"Using default recovery lag: {recovery_lag}")
 
+    cohort = uses_cohort_semantics(mode, recovery_lag)
+    log_alpha = uses_log_alpha(mode)
+    if cohort:
+        logging.debug(
+            f"Incidence data with recovery lag {recovery_lag} <= 1 period: "
+            "using period-cohort rates"
+        )
+
     if mode == "cumulative":
         # CUMULATIVE MODE: C is cumulative cases (always increasing)
         # Calculate compartments from C
@@ -164,13 +268,16 @@ def feature_engineering(
         # INCIDENCE MODE: I is incident cases (can vary)
         # Calculate compartments from I
         engineered_data = _calculate_compartments_incidence(
-            engineered_data, has_vaccination, settings, recovery_lag
+            engineered_data, has_vaccination, settings, recovery_lag, cohort=cohort
         )
     else:
         raise ValueError(f"Invalid mode: {mode}. Must be 'cumulative' or 'incidence'")
 
     # Calculate epidemiological rates (same for both modes)
-    engineered_data = _calculate_rates(engineered_data, has_vaccination)
+    offset = incidence_offset if mode == "incidence" else 0.0
+    engineered_data = _calculate_rates(
+        engineered_data, has_vaccination, cohort=cohort, offset=offset
+    )
 
     # R0: Basic reproduction number
     engineered_data = engineered_data.assign(
@@ -181,11 +288,19 @@ def feature_engineering(
     logging.debug(f"When completing assignments, columns are {engineered_data.columns}")
 
     # Prepare rates for logit transformation and apply it
-    engineered_data = prepare_for_logit_function(engineered_data)
-    engineered_data = add_logit_ratios(engineered_data)
+    engineered_data = prepare_for_logit_function(engineered_data, log_alpha=log_alpha)
+    engineered_data = add_logit_ratios(
+        engineered_data, cohort=cohort, log_alpha=log_alpha
+    )
+
+    # Count undefined rates (division by zero) that the fill below replaces.
+    # The last row has no next period, so its rates are always undefined.
+    present = [r for r in RATIOS if r in engineered_data.columns]
+    n_filled = int(engineered_data[present].iloc[:-1].isna().sum().sum())
 
     # Final cleanup: forward fill then zero fill any remaining NaN values
     engineered_data = engineered_data.ffill().fillna(0)
+    engineered_data.attrs["n_filled_rates"] = n_filled
 
     logging.debug(
         f"When completing feature engineering, columns are {engineered_data.columns}"
@@ -260,46 +375,66 @@ def _calculate_compartments_cumulative(
 
 
 def _calculate_compartments_incidence(
-    data: pd.DataFrame, has_vaccination: bool, settings, recovery_lag: float = None
+    data: pd.DataFrame,
+    has_vaccination: bool,
+    settings,
+    recovery_lag: float = None,
+    cohort: bool = False,
 ) -> pd.DataFrame:
     """
     Calculate SIRD compartments from incident cases I.
+
+    ``I`` stays the period incidence. The active-infection stock, which the
+    rates divide by, is ``I_active``:
+
+    - cohort mode (recovery lag <= 1 period): each period's cases are the
+      whole infectious cohort, so ``I_active = I`` and ``R = C - I - D``;
+    - longer lags (daily, business-day, weekly data): ``C = cumsum(I)`` and
+      the compartments follow cumulative mode, ``R = C_lagged - D`` and
+      ``I_active = C - C_lagged``, the cases of the last ``recovery_lag``
+      periods. ``C = I_active + R + D`` holds in every row (#178).
 
     Args:
         data: DataFrame with I, D, N columns
         has_vaccination: Whether V (vaccination) column is present
         settings: Config settings object
         recovery_lag: Recovery lag in periods (can be fractional)
+        cohort: If True, every earlier cohort has been removed by period t,
+            so R = C - I - D (see uses_cohort_semantics)
     """
-    import numpy as np
-
     # Use provided recovery_lag or default from settings
     lag = recovery_lag if recovery_lag is not None else settings.RECOVERY_LAG
 
-    # I is already present (incident cases per period)
-    # Need to calculate C, R, S, A
+    incidence = data["I"]
+
+    if not cohort:
+        # Rolling stock of the last `lag` periods, as in cumulative mode
+        cumulative = data.drop(columns=["I"]).assign(C=incidence.cumsum())
+        data = _calculate_compartments_cumulative(
+            cumulative, has_vaccination, settings, lag
+        )
+        data = data.rename(columns={"I": ACTIVE_INFECTIONS, "dI": "dI_active"})
+        # C - C_lagged leaves rounding error (about 1e-12) where no case is
+        # active; set it to zero so that undefined rates are detected
+        stock = data[ACTIVE_INFECTIONS]
+        stock = stock.where(stock.abs() > 1e-9 * data["C"].abs().clip(lower=1), 0.0)
+        data = data.assign(
+            **{ACTIVE_INFECTIONS: stock},
+            R=data["C"] - stock - data["D"],
+        )
+        data = data.assign(A=data["S"] + data[ACTIVE_INFECTIONS])
+        data = data.assign(dA=-data["A"].diff(periods=-1))
+        data = data.assign(dR=-data["R"].diff(periods=-1))
+        data = data.assign(dI_active=-data[ACTIVE_INFECTIONS].diff(periods=-1))
+        data.insert(0, "I", incidence)
+        data = data.assign(dI=-data["I"].diff(periods=-1))
+        return data
 
     # C: Cumulative cases (cumsum of incident)
-    data = data.assign(C=data["I"].cumsum())
+    data = data.assign(C=incidence.cumsum())
 
-    # R: Recovered (cumulative incident minus deaths, lagged)
-    # Support fractional lags via interpolation
-    if lag == int(lag):
-        # Integer lag - use standard shift
-        recovered_cumulative = data["I"].shift(int(lag)).fillna(0).cumsum()
-    else:
-        # Fractional lag - use weighted interpolation
-        lag_floor = int(np.floor(lag))
-        lag_ceil = int(np.ceil(lag))
-        weight = lag - lag_floor
-
-        shifted_floor = data["I"].shift(lag_floor).fillna(0)
-        shifted_ceil = data["I"].shift(lag_ceil).fillna(0)
-
-        # Linear interpolation between floor and ceil
-        recovered_incident = (1 - weight) * shifted_floor + weight * shifted_ceil
-        recovered_cumulative = recovered_incident.cumsum()
-
+    # All cohorts before t have been removed: R_t = C_(t-1) - D_t
+    recovered_cumulative = data["C"] - incidence
     data = data.assign(R=(recovered_cumulative - data["D"]).clip(lower=0))
 
     # S: Susceptible population
@@ -310,13 +445,15 @@ def _calculate_compartments_incidence(
         # SIRD: S = N - C (simplified, assumes no recovered flow back to S)
         data = data.assign(S=data["N"] - data["C"])
 
+    # The period's cases are the infectious cohort
+    data = data.assign(**{ACTIVE_INFECTIONS: incidence})
+
     # A: At-risk population (S + I)
-    # For annual data, I represents average active during period
     data = data.assign(A=data["S"] + data["I"])
 
-    # Calculate differences
-    # dC is just I (incident cases)
-    data = data.assign(dC=data["I"])
+    # Calculate forward differences: dX_t = X_(t+1) - X_t
+    # dC_t = I_(t+1), the new cases of the next period
+    data = data.assign(dC=-data["C"].diff(periods=-1))
     data = data.assign(dA=-data["A"].diff(periods=-1))
     data = data.assign(dS=-data["S"].diff(periods=-1))
     data = data.assign(dI=-data["I"].diff(periods=-1))
@@ -331,16 +468,41 @@ def _calculate_compartments_incidence(
     return data
 
 
-def _calculate_rates(data: pd.DataFrame, has_vaccination: bool) -> pd.DataFrame:
-    """Calculate epidemiological rates (alpha, beta, gamma, delta)."""
+def _calculate_rates(
+    data: pd.DataFrame,
+    has_vaccination: bool,
+    cohort: bool = False,
+    offset: float = 0.0,
+) -> pd.DataFrame:
+    """
+    Calculate epidemiological rates (alpha, beta, gamma, delta).
+
+    The rate in row t describes the step from t to t+1, so the last row has
+    no rate. In cohort mode (see uses_cohort_semantics) gamma is the share of
+    the next cohort that dies, and beta = 1 - gamma: the whole cohort of
+    period t leaves I by t+1.
+
+    ``offset`` is added to the case counts (I and dC) in the formulas, so
+    that zero-case periods give defined rates.
+    """
+    # Infectious stock: I_active in incidence mode, I in cumulative mode
+    stock = data[ACTIVE_INFECTIONS] if ACTIVE_INFECTIONS in data.columns else data.I
+    cases = stock + offset
+    new_cases = data.dC + offset
+
     # Alpha: infection rate
-    data = data.assign(alpha=(data.A * data.dC) / (data.I * data.S))
+    data = data.assign(alpha=(data.A * new_cases) / (cases * data.S))
 
-    # Beta: recovery rate
-    data = data.assign(beta=data.dR / data.I)
+    if cohort:
+        # Gamma: deaths in t+1 per new case in t+1; beta: the rest of the cohort
+        data = data.assign(gamma=data.dD / new_cases)
+        data = data.assign(beta=1 - data.gamma)
+    else:
+        # Beta: recovery rate
+        data = data.assign(beta=data.dR / cases)
 
-    # Gamma: mortality rate
-    data = data.assign(gamma=data.dD / data.I)
+        # Gamma: mortality rate
+        data = data.assign(gamma=data.dD / cases)
 
     # Delta: vaccination rate (SIRDV only)
     if has_vaccination:

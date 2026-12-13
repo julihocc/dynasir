@@ -6,6 +6,7 @@ import itertools
 import logging
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -14,7 +15,8 @@ from box import Box
 from scipy.stats import gmean, hmean
 
 from ..core.config import get_settings
-from ..core.constants import COMPARTMENTS, FORECASTING_LEVELS
+from ..core.constants import ACTIVE_INFECTIONS, FORECASTING_LEVELS, RESULT_COMPARTMENTS
+from ..data.features import LOG_ALPHA
 
 
 def _warn_if_flat_median_incidence_forecast(
@@ -46,6 +48,7 @@ def _run_single_simulation(
     forecasting_interval: pd.DatetimeIndex,
     simulation_levels: Tuple[str, ...],
     importation_rate: float = 0.0,
+    cohort: Optional[bool] = None,
 ) -> Tuple[Tuple[str, ...], pd.DataFrame]:
     """
     Helper function to run a single simulation scenario.
@@ -66,7 +69,11 @@ def _run_single_simulation(
     """
     # Create temporary simulation object to use its method
     temp_sim = EpidemicSimulation(
-        data, forecasting_box, forecasting_interval, importation_rate=importation_rate
+        data,
+        forecasting_box,
+        forecasting_interval,
+        importation_rate=importation_rate,
+        cohort=cohort,
     )
     result = temp_sim.simulate_for_given_levels(simulation_levels)
     return (simulation_levels, result)
@@ -83,11 +90,24 @@ class EpidemicSimulation:
         forecasting_box: Dict[str, pd.DataFrame],
         forecasting_interval: pd.DatetimeIndex,
         importation_rate: float = 0.0,
+        cohort: Optional[bool] = None,
     ):
         self.data = data
         self.forecasting_box = forecasting_box
         self.forecasting_interval = forecasting_interval
         self.importation_rate = importation_rate
+        # log_alpha only means alpha is unbounded. Cohort semantics are the
+        # case where beta is not forecast on its own (beta = 1 - gamma).
+        if cohort is None:
+            columns = getattr(data, "columns", [])
+            self.cohort = LOG_ALPHA in columns and "logit_beta" not in columns
+        else:
+            self.cohort = cohort
+        # Incidence data with an active-infection stock (recovery lag above one
+        # period): I is period incidence and I_active the stock (#178)
+        self.incidence_stock = not self.cohort and ACTIVE_INFECTIONS in getattr(
+            data, "columns", []
+        )
 
         # Detect if we have vaccination (delta rate present)
         self.has_vaccination = "delta" in forecasting_box
@@ -116,7 +136,9 @@ class EpidemicSimulation:
         Returns:
             DataFrame with simulated compartment values
         """
-        # Get initial state from the last historical data point
+        # Initial state: the last historical period. Its rates are not used:
+        # the rate of the step from the last period to the first forecast
+        # period is the first forecast value.
         last_hist = self.data.iloc[-1]
 
         # Current state variables
@@ -127,21 +149,15 @@ class EpidemicSimulation:
         # A and C are also needed (A used in alpha term)
         A = last_hist.A
         C = last_hist.C
+        # Infectious stock: the period's cases in cohort mode, I_active for
+        # incidence data with longer lags, I in cumulative mode
+        I_stock = last_hist[ACTIVE_INFECTIONS] if self.incidence_stock else I
 
         # Initialize V if vaccination is present
         if self.has_vaccination:
             V = last_hist.V if "V" in last_hist.index else 0
         else:
             V = 0
-
-        # Current rates (from history) used for the first step calculation
-        alpha = last_hist.alpha
-        beta = last_hist.beta
-        gamma = last_hist.gamma
-        if self.has_vaccination:
-            delta = last_hist.delta if "delta" in last_hist.index else 0
-        else:
-            delta = 0
 
         # Get forecasted rates as numpy arrays for performance
         forecast_alphas = (
@@ -170,91 +186,86 @@ class EpidemicSimulation:
 
         n_steps = len(self.forecasting_interval)
 
-        # Pre-allocate result arrays
-        # SIRD: A, C, S, I, R, D, alpha, beta, gamma (9 columns)
-        # SIRDV: A, C, S, I, R, D, V, alpha, beta, gamma, delta (11 columns)
-        n_cols = 11 if self.has_vaccination else 9
-        results = np.zeros((n_steps, n_cols))
+        columns = ["A", "C", "S", "I"]
+        if self.cohort or self.incidence_stock:
+            columns.append(ACTIVE_INFECTIONS)
+        columns += ["R", "D"]
+        if self.has_vaccination:
+            columns.append("V")
+        columns += ["alpha", "beta", "gamma"]
+        if self.has_vaccination:
+            columns.append("delta")
+        results = np.zeros((n_steps, len(columns)))
 
         for i in range(n_steps):
-            # Dynamics using CURRENT (previous step's) state and rates
-            # Calculate flows
-            # Force of Infection = alpha * I / A + epsilon (importation)
+            # Rates of the step that ends at forecasting_interval[i]
+            alpha = forecast_alphas[i]
+            beta = forecast_betas[i]
+            gamma = forecast_gammas[i]
+            delta = forecast_deltas[i] if self.has_vaccination else 0.0
+
+            # Force of Infection = alpha * I_stock / A + epsilon (importation)
             # New Infections = FoI * S
-            force_of_infection = (alpha * I / A) + self.importation_rate
+            force_of_infection = (alpha * I_stock / A) + self.importation_rate
             infection = force_of_infection * S
+            vaccination = delta * S if self.has_vaccination else 0.0
 
-            recovery = beta * I
-            death = gamma * I
-
-            if self.has_vaccination:
-                # Vaccination flow: delta * S
-                vaccination = delta * S
-                # Update S with both infection and vaccination
-                new_S = S - infection - vaccination
-                new_V = V + vaccination
+            if self.cohort:
+                # I is the cases of the period: the whole current cohort leaves
+                # I, and the new infections form the next period's cohort.
+                infection = min(infection, S - vaccination)
+                death = gamma * infection
+                new_I = infection
+                new_stock = infection
+                new_R = R + I - death
+                new_C = None  # set below from the compartments
+            elif self.incidence_stock:
+                # I is the period's new cases; I_active is the stock that
+                # recovers and dies (#178)
+                recovery = beta * I_stock
+                death = gamma * I_stock
+                new_stock = I_stock + infection - recovery - death
+                new_I = infection
+                new_R = R + recovery
+                new_C = C + infection
             else:
-                # SIRD: S only reduced by infection
-                new_S = S - infection
-                new_V = 0
+                recovery = beta * I
+                death = gamma * I
+                # I(t) = I(t-1) + infection - recovery - death
+                new_I = I + infection - recovery - death
+                new_stock = new_I
+                new_R = R + recovery
+                new_C = None  # set below from the compartments
 
-            # I(t) = I(t-1) + infection - recovery - death
-            new_I = I + infection - recovery - death
-            new_R = R + recovery
+            new_S = S - infection - vaccination
+            new_V = V + vaccination if self.has_vaccination else 0
             new_D = D + death
 
-            new_C = new_I + new_R + new_D
-            new_A = new_S + new_I
+            if new_C is None:
+                new_C = new_I + new_R + new_D
+            new_A = new_S + new_stock
 
-            # Get the rates for THIS forecasted step (to be used in NEXT iteration)
-            new_alpha = forecast_alphas[i]
-            new_beta = forecast_betas[i]
-            new_gamma = forecast_gammas[i]
-            if self.has_vaccination:
-                new_delta = forecast_deltas[i]
-
-            # Store results
-            results[i, 0] = new_A
-            results[i, 1] = new_C
-            results[i, 2] = new_S
-            results[i, 3] = new_I
-            results[i, 4] = new_R
-            results[i, 5] = new_D
-            if self.has_vaccination:
-                results[i, 6] = new_V
-                results[i, 7] = new_alpha
-                results[i, 8] = new_beta
-                results[i, 9] = new_gamma
-                results[i, 10] = new_delta
-            else:
-                results[i, 6] = new_alpha
-                results[i, 7] = new_beta
-                results[i, 8] = new_gamma
+            row = {
+                "A": new_A,
+                "C": new_C,
+                "S": new_S,
+                "I": new_I,
+                ACTIVE_INFECTIONS: new_stock,
+                "R": new_R,
+                "D": new_D,
+                "V": new_V,
+                "alpha": alpha,
+                "beta": beta,
+                "gamma": gamma,
+                "delta": delta,
+            }
+            results[i] = [row[column] for column in columns]
 
             # Update state for next iteration
             S, I, R, D, A, C = new_S, new_I, new_R, new_D, new_A, new_C
-            alpha, beta, gamma = new_alpha, new_beta, new_gamma
+            I_stock = new_stock
             if self.has_vaccination:
                 V = new_V
-                delta = new_delta
-
-        # Create DataFrame from results
-        if self.has_vaccination:
-            columns = [
-                "A",
-                "C",
-                "S",
-                "I",
-                "R",
-                "D",
-                "V",
-                "alpha",
-                "beta",
-                "gamma",
-                "delta",
-            ]
-        else:
-            columns = ["A", "C", "S", "I", "R", "D", "alpha", "beta", "gamma"]
 
         simulation_df = pd.DataFrame(
             results, index=self.forecasting_interval, columns=columns
@@ -293,30 +304,36 @@ class EpidemicSimulation:
         """
         Run epidemic simulations for all combinations of rate confidence levels.
 
-        This method supports both sequential and parallel execution modes:
-        - n_jobs=1: Sequential execution (original behavior)
-        - n_jobs>1: Parallel execution with specified number of workers
-        - n_jobs=None: Auto-detect CPU count and use parallel execution
+        Execution modes:
+        - n_jobs=None: use the configured default. This is sequential unless the
+          ``PARALLEL_SIMULATIONS`` setting is enabled, in which case
+          ``N_SIMULATION_JOBS`` (or the CPU count) workers are used.
+        - n_jobs=1: sequential execution.
+        - n_jobs>1: a process pool with that many workers.
+
+        Each scenario takes milliseconds, so a process pool rarely pays off: on
+        Windows and macOS, where workers are started with ``spawn``, starting
+        them usually costs far more than the simulations themselves. Spawned
+        workers also re-import the calling script, so scripts that request
+        parallel execution need an ``if __name__ == "__main__":`` guard. If the
+        pool breaks (for example because that guard is missing), the
+        simulations are rerun sequentially and a warning is logged.
 
         Args:
-            n_jobs: Number of parallel jobs to use:
-                - None: Auto-detect CPU count (default from config)
-                - 1: Sequential execution
-                - >1: Parallel execution with specified workers
+            n_jobs: Number of parallel jobs (None for the configured default,
+                1 for sequential, >1 for a process pool with that many workers).
 
         Raises:
             ValueError: If n_jobs < 1
 
         Examples:
+            >>> sim.run_simulations()  # Configured default (sequential)
             >>> sim.run_simulations(n_jobs=1)  # Sequential
-            >>> sim.run_simulations(n_jobs=4)  # 4 parallel workers
-            >>> sim.run_simulations(n_jobs=None)  # Auto-detect CPUs
+            >>> sim.run_simulations(n_jobs=4)  # 4 worker processes
         """
-        # Validate n_jobs parameter
         if n_jobs is not None and n_jobs < 1:
             raise ValueError("n_jobs must be None or >= 1")
 
-        # Get default from config if not specified
         if n_jobs is None:
             settings = get_settings()
             if settings.PARALLEL_SIMULATIONS:
@@ -326,87 +343,57 @@ class EpidemicSimulation:
 
         self.create_simulation_box()
 
-        # Generate all scenario combinations
         # SIRD: 27 scenarios (3^3), SIRDV: 81 scenarios (3^4)
-        if self.has_vaccination:
-            scenarios = list(
-                itertools.product(
-                    FORECASTING_LEVELS,
-                    FORECASTING_LEVELS,
-                    FORECASTING_LEVELS,
-                    FORECASTING_LEVELS,
-                )
-            )
-            logging.info(f"Running {len(scenarios)} SIRDV scenarios (3^4)")
-        else:
-            scenarios = list(
-                itertools.product(
-                    FORECASTING_LEVELS, FORECASTING_LEVELS, FORECASTING_LEVELS
-                )
-            )
-            logging.info(f"Running {len(scenarios)} SIRD scenarios (3^3)")
+        n_rates = 4 if self.has_vaccination else 3
+        scenarios = list(itertools.product(FORECASTING_LEVELS, repeat=n_rates))
+        logging.info(
+            f"Running {len(scenarios)} {'SIRDV' if self.has_vaccination else 'SIRD'} "
+            f"scenarios (3^{n_rates})"
+        )
 
         if n_jobs == 1:
-            # Sequential execution (original behavior)
-            for current_levels in scenarios:
-                current_simulation = self.simulate_for_given_levels(current_levels)
+            self._run_sequential(scenarios)
+            return
 
-                if self.has_vaccination:
-                    # Unpack 4 levels for SIRDV
-                    (
-                        logit_alpha_level,
-                        logit_beta_level,
-                        logit_gamma_level,
-                        logit_delta_level,
-                    ) = current_levels
-                    self.simulation[logit_alpha_level][logit_beta_level][
-                        logit_gamma_level
-                    ][logit_delta_level] = current_simulation
-                else:
-                    # Unpack 3 levels for SIRD
-                    logit_alpha_level, logit_beta_level, logit_gamma_level = (
-                        current_levels
-                    )
-                    self.simulation[logit_alpha_level][logit_beta_level][
-                        logit_gamma_level
-                    ] = current_simulation
-        else:
-            # Parallel execution
-            with ProcessPoolExecutor(max_workers=n_jobs) as executor:
-                # Submit all simulation jobs
-                future_to_scenario = {
-                    executor.submit(
-                        _run_single_simulation,
-                        self.data,
-                        self.forecasting_box,
-                        self.forecasting_interval,
-                        scenario,
-                        self.importation_rate,
-                    ): scenario
-                    for scenario in scenarios
-                }
+        try:
+            self._run_parallel(scenarios, n_jobs)
+        except BrokenProcessPool:
+            logging.warning(
+                "The simulation process pool broke (a worker process exited unexpectedly), "
+                "so the simulations were rerun sequentially. On Windows and macOS worker "
+                "processes re-import the calling script; put the code that runs simulations "
+                'under an `if __name__ == "__main__":` guard, or use n_jobs=1 (the default).'
+            )
+            self.create_simulation_box()
+            self._run_sequential(scenarios)
 
-                # Collect results as they complete
-                for future in as_completed(future_to_scenario):
-                    levels, simulation_result = future.result()
+    def _run_sequential(self, scenarios) -> None:
+        for levels in scenarios:
+            self._store_simulation(levels, self.simulate_for_given_levels(levels))
 
-                    if self.has_vaccination:
-                        # Unpack 4 levels for SIRDV
-                        (
-                            logit_alpha_level,
-                            logit_beta_level,
-                            logit_gamma_level,
-                            logit_delta_level,
-                        ) = levels
-                        self.simulation[logit_alpha_level][logit_beta_level][
-                            logit_gamma_level
-                        ][logit_delta_level] = simulation_result
-                    else:
-                        # Unpack 3 levels for SIRD
-                        logit_alpha_level, logit_beta_level, logit_gamma_level = levels
-                        self.simulation[logit_alpha_level][logit_beta_level][
-                            logit_gamma_level
-                        ] = simulation_result
+    def _run_parallel(self, scenarios, n_jobs: int) -> None:
+        with ProcessPoolExecutor(max_workers=n_jobs) as executor:
+            futures = [
+                executor.submit(
+                    _run_single_simulation,
+                    self.data,
+                    self.forecasting_box,
+                    self.forecasting_interval,
+                    scenario,
+                    self.importation_rate,
+                    self.cohort,
+                )
+                for scenario in scenarios
+            ]
+            for future in as_completed(futures):
+                self._store_simulation(*future.result())
+
+    def _store_simulation(self, levels, simulation_result: pd.DataFrame) -> None:
+        """Store one scenario's result in the nested simulation box."""
+        node = self.simulation
+        for level in levels[:-1]:
+            node = node[level]
+        node[levels[-1]] = simulation_result
 
     def create_results_dataframe(self, compartment: str) -> pd.DataFrame:
         """
@@ -484,7 +471,7 @@ class EpidemicSimulation:
             ][FORECASTING_LEVELS[0]]
 
         available_compartments = [
-            c for c in COMPARTMENTS if c in sample_simulation.columns
+            c for c in RESULT_COMPARTMENTS if c in sample_simulation.columns
         ]
 
         for compartment in available_compartments:

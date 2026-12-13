@@ -2,11 +2,13 @@
 
 Note: DynaSIR (formerly epydemics) is the canonical package name going forward.
 
-**Version 1.0.0** - Official dynasir release and publication-ready reporting tools
+**Version 1.1.0** - Adds the constrained forecaster and conformal interval tools of the DynaSIR manuscript
 
 `dynasir` is a Python library for epidemiological modeling and forecasting. It provides tools for creating, fitting, and evaluating discrete SIRD/SIRDV models with time-dependent parameters. The library is designed to be flexible and extensible, allowing users to easily incorporate their own data and models.
 
 **📖 New Users?** Start with the **[User Guide](docs/USER_GUIDE.md)** to understand when and how to use dynasir.
+
+✨ **v1.1.0 Features**: `ConstrainedSIRDModel` keeps `beta + gamma < 1` in every forecast and draws VAR Monte Carlo predictive paths; `dynasir.analysis.intervals` calibrates them with conformal and CQR intervals and scores them with the weighted interval score. See [Constrained Forecasting](docs/user-guide/constrained-forecasting.md).
 
 ✨ **v1.0.0 Features**: Publication-ready reporting tools with ModelReport class for Markdown, LaTeX, and high-DPI figure export. See [Reporting Guide](docs/REPORTING_GUIDE.md) for complete workflow examples.
 
@@ -19,10 +21,11 @@ Note: DynaSIR (formerly epydemics) is the canonical package name going forward.
 -   **Temporal Aggregation** (v0.9.0): Frequency-aware aggregation that skips resampling when source and target frequencies match.
 -   **Business Day Support** (v0.9.0): Dedicated handler for trading-day calendars (252 days/year) with validated lags and recovery windows.
 -   **Data Container**: A convenient class for loading, preprocessing, and storing epidemiological data.
--   **Parallel Simulations**: Multi-core support for faster Monte Carlo simulations (27 scenarios for SIRD, 81 for SIRDV).
+-   **Scenario Simulations**: 27 scenarios for SIRD, 81 for SIRDV, run sequentially by default, with an optional process pool (`n_jobs`).
 -   **Result Caching**: File-based caching to avoid recomputing identical analyses.
 -   **Model Evaluation**: Tools for evaluating model performance with MAE, MSE, RMSE, MAPE, SMAPE metrics.
 -   **Visualization**: Professional plotting functions for results and forecasts.
+-   **Constrained Forecasting and Predictive Intervals** (unreleased, planned for v1.1.0): `ConstrainedSIRDModel` keeps `beta + gamma < 1` with a stick-breaking map and draws VAR Monte Carlo paths; `dynasir.analysis.intervals` calibrates them with conformal methods and scores them. See [Constrained Forecasting](docs/user-guide/constrained-forecasting.md).
 -   **Reporting Tools** (v0.11.1): Publication-ready report generation with Markdown, LaTeX, and high-DPI figure exports. See `ModelReport` class and [examples/notebooks/07_reporting_and_publication.ipynb](examples/notebooks/07_reporting_and_publication.ipynb).
 
 > **✅ Native Multi-Frequency**: v0.9.0 processes annual/monthly/weekly/business-day data without artificial daily reindexing. See [User Guide](docs/USER_GUIDE.md#annual-surveillance-data-workaround) for frequency guidance.
@@ -48,7 +51,7 @@ The SIRDV model extends the classical SIRD model by incorporating vaccination:
 - Automatic detection from vaccination data
 - 81 simulation scenarios (3⁴ confidence levels)
 - Conservation law: N = S + I + R + D + V
-- Parallel execution recommended for performance
+- Sequential simulation by default; the 81 scenarios take well under a second
 
 ## Quick Start: Reporting
 
@@ -88,6 +91,14 @@ You can install `dynasir` from PyPI:
 pip install dynasir
 ```
 
+The base install includes the VAR forecasting backend. The Prophet and ARIMA backends are optional extras:
+
+```bash
+pip install "dynasir[prophet]"  # Prophet backend
+pip install "dynasir[arima]"    # ARIMA backend (pmdarima)
+pip install "dynasir[all]"      # all optional backends
+```
+
 To install the latest development version, you can clone this repository and install it in editable mode:
 
 ```bash
@@ -103,6 +114,7 @@ pip install -e .
 -   **[Tutorial](docs/tutorials/TUTORIAL.md)**: Step-by-step guide for COVID-19 forecasting
 -   **[CHANGELOG.md](docs/CHANGELOG.md)**: Version history and detailed changes
 -   **[Quick Reference](docs/QUICK_REFERENCE.md)**: Quick lookup for common workflows
+-   **[Constrained Forecasting](docs/user-guide/constrained-forecasting.md)**: `ConstrainedSIRDModel`, Monte Carlo predictive paths and conformal calibration
 
 **Developer Documentation**:
 -   **[Architecture](docs/architecture/ARCHITECTURE.md)**: High-level architecture overview

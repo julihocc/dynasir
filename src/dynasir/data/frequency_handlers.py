@@ -17,6 +17,48 @@ from typing import Dict, Optional, Type
 
 import pandas as pd
 
+# pandas base frequency codes mapped to DynaSIR frequency codes
+_BASE_FREQUENCY_CODES = {
+    "D": "D",
+    "B": "B",
+    "W": "W",
+    "M": "ME",
+    "ME": "ME",
+    "MS": "ME",
+    "BM": "ME",
+    "BME": "ME",
+    "BMS": "ME",
+    "Q": "QE",
+    "QE": "QE",
+    "QS": "QE",
+    "BQ": "QE",
+    "BQE": "QE",
+    "BQS": "QE",
+    "Y": "YE",
+    "YE": "YE",
+    "YS": "YE",
+    "A": "YE",
+    "AS": "YE",
+    "BY": "YE",
+    "BYE": "YE",
+    "BYS": "YE",
+    "BA": "YE",
+    "BAS": "YE",
+}
+
+
+def base_frequency_code(freq) -> Optional[str]:
+    """
+    Map a pandas frequency string to its DynaSIR code, ignoring the anchor.
+
+    ``'W-MON'`` gives ``'W'``, ``'QS-OCT'`` gives ``'QE'`` and ``'YE-DEC'``
+    gives ``'YE'``. Returns None for an empty or unknown code.
+    """
+    if not freq:
+        return None
+    base = str(freq).split("-")[0].upper()
+    return _BASE_FREQUENCY_CODES.get(base)
+
 
 def make_forecast_index(
     index: pd.DatetimeIndex, steps: int, frequency: Optional[str] = None
@@ -227,17 +269,17 @@ class AnnualFrequencyHandler(FrequencyHandler):
     """
     Handler for annual frequency data.
 
-    Warning:
-        Annual frequency with incidence mode may produce constant rates, preventing
-        VAR model fitting. This occurs because recovery_lag rounds to 0 years,
-        causing beta = I/I = 1.0 (constant).
+    The recovery lag is 14/365 years, below one period, so incidence data is
+    modelled as period cohorts: the cases of year t are the infectious group
+    for the step to year t+1. The infection rate is then about the growth ratio
+    I(t+1)/I(t) scaled by the susceptible share, beta = 1 - gamma, and
+    ``results["I"]`` is annual incidence.
 
-        Recommended alternatives:
-        - Use monthly (ME) or weekly (W) frequency for eliminated diseases
-        - Use cumulative mode if data represents cumulative totals
-        - Wait for non-VAR backends (ARIMA, Prophet) in future versions
-
-        See docs/user-guide/known-limitations.md for details.
+    Note:
+        A fit on a few dozen annual observations does not imply forecast skill.
+        Zero-case years make rates undefined (see ``incidence_offset`` in
+        DataContainer), and scenario ranges widen quickly with the horizon.
+        See docs/user-guide/known-limitations.md.
     """
 
     frequency_code = "YE"  # Modern pandas alias for year-end
@@ -267,6 +309,36 @@ class AnnualFrequencyHandler(FrequencyHandler):
         return 10
 
 
+class QuarterlyFrequencyHandler(FrequencyHandler):
+    """Handler for quarterly frequency data."""
+
+    frequency_code = "QE"  # Modern pandas alias for quarter-end
+    frequency_name = "quarterly"
+    periods_per_year = 4
+
+    def validate_data(self, data: pd.DataFrame) -> None:
+        """Validate quarterly frequency data."""
+        if len(data) < 8:
+            raise ValueError(
+                f"Quarterly data requires at least 8 observations (2 years), got {len(data)}"
+            )
+
+        if not isinstance(data.index, pd.DatetimeIndex):
+            raise ValueError("Quarterly frequency data must have DatetimeIndex")
+
+    def get_recovery_lag(self) -> float:
+        """14 days ≈ 0.15 quarters (14/91)."""
+        return 14 / 91
+
+    def get_default_max_lag(self) -> int:
+        """Use up to 4 lags for quarterly data (one year)."""
+        return 4
+
+    def get_min_observations(self) -> int:
+        """At least 8 quarters (2 years) for quarterly analysis."""
+        return 8
+
+
 class FrequencyHandlerRegistry:
     """
     Factory and registry for frequency handlers.
@@ -281,9 +353,12 @@ class FrequencyHandlerRegistry:
         "B": BusinessDayFrequencyHandler,
         "W": WeeklyFrequencyHandler,
         "ME": MonthlyFrequencyHandler,
+        "QE": QuarterlyFrequencyHandler,
         "YE": AnnualFrequencyHandler,
         # Legacy aliases (deprecated in pandas 2.2+)
         "M": MonthlyFrequencyHandler,
+        "Q": QuarterlyFrequencyHandler,
+        "QS": QuarterlyFrequencyHandler,
         "Y": AnnualFrequencyHandler,
         # Friendly names
         "daily": DailyFrequencyHandler,
@@ -292,6 +367,7 @@ class FrequencyHandlerRegistry:
         "bday": BusinessDayFrequencyHandler,
         "weekly": WeeklyFrequencyHandler,
         "monthly": MonthlyFrequencyHandler,
+        "quarterly": QuarterlyFrequencyHandler,
         "annual": AnnualFrequencyHandler,
     }
 
@@ -345,7 +421,7 @@ class FrequencyHandlerRegistry:
         unique_handlers = {}
         for frequency, handler_class in cls._HANDLERS.items():
             # Use frequency code as key, skip legacy aliases
-            if frequency not in ("M", "Y"):
+            if frequency not in ("M", "Q", "QS", "Y"):
                 unique_handlers[frequency] = handler_class()
 
         return unique_handlers
@@ -381,8 +457,8 @@ def get_frequency_handler(frequency: str) -> FrequencyHandler:
 
     Examples:
         >>> handler = get_frequency_handler('annual')
-        >>> handler.get_recovery_lag()
-        1
+        >>> round(handler.get_recovery_lag(), 4)  # 14 days in years
+        0.0384
         >>> handler.get_default_max_lag()
         3
     """
@@ -410,26 +486,17 @@ def detect_frequency_from_index(date_index: pd.DatetimeIndex) -> str:
         inferred_freq = pd.infer_freq(date_index)
 
         if inferred_freq is not None:
-            inferred_freq_str = str(inferred_freq).upper()
-
-            # Map inferred frequency to standard codes
-            # Check Y/A BEFORE D (since 'D' appears in 'YE-DEC')
-            if "Y" in inferred_freq_str or "A" in inferred_freq_str:
-                return "YE"
-            elif "M" in inferred_freq_str:
-                return "ME"
-            elif "W" in inferred_freq_str:
-                return "W"
-            elif "B" in inferred_freq_str:
-                return "B"
-            elif "D" in inferred_freq_str:
-                return "D"
+            # Map on the base code: 'W-MON' -> 'W', 'QS-OCT' -> 'QE'. Matching
+            # substrings misread 'W-MON' as monthly and 'W-SAT' as annual.
+            base = base_frequency_code(inferred_freq)
+            if base is not None:
+                return base
 
         # Manual detection based on time deltas (average across all observations)
         deltas = (date_index[1:] - date_index[:-1]).days
         avg_delta = deltas.mean()
 
-        # Thresholds: D < 1.5, B ~ 0.7 (weekday only), W < 10, ME < 40, YE >= 40
+        # Thresholds: D < 1.5, B ~ 0.7, W < 10, ME < 40, QE about 91, else YE
         # Note: Business day average is ~0.7 days (skips weekends)
         if avg_delta < 0.8:  # Business day has lower average due to weekend skips
             return "B"
@@ -439,6 +506,8 @@ def detect_frequency_from_index(date_index: pd.DatetimeIndex) -> str:
             return "W"
         elif avg_delta < 40:
             return "ME"
+        elif 80 <= avg_delta <= 120:
+            return "QE"
         else:
             return "YE"
 
@@ -456,6 +525,8 @@ def detect_frequency_from_index(date_index: pd.DatetimeIndex) -> str:
                 return "W"
             elif days < 40:
                 return "ME"
+            elif 80 <= days <= 120:
+                return "QE"
             else:
                 return "YE"
         except Exception:

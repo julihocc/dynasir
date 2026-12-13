@@ -1,186 +1,102 @@
 # Known Limitations
 
-This document describes known limitations in the dynasir library and provides recommended workarounds.
+## Annual Incidence Forecasts
 
-## Annual Incidence Data with VAR Forecasting
+Annual incidence data is supported natively. A successful fit, however, does
+not guarantee a useful forecast.
 
-**Version Affected**: v0.9.0+
-**Severity**: ⚠️ **High** - VAR model fitting will fail
-**Status**: Documented limitation with clear workarounds
+Short annual series (including series with a few dozen observations) may not
+contain enough information to estimate stable dynamics. The median infected
+forecast can remain flat while the scenario range grows, and reproduction
+numbers can be unstable. There is no universal observation-count threshold
+that guarantees adequate forecast skill.
 
-### Problem Description
+When using annual incidence data:
 
-When using **annual frequency** (`freq='YE'`) data with **incidence mode** (`mode='incidence'`), the VAR forecasting model cannot fit successfully due to mathematical constraints.
+- Validate at the intended forecast horizon with rolling-origin evaluation and
+  compare with simple baselines.
+- Inspect the median and individual scenario range; `generate_result()` warns
+  when the median infected forecast is flat despite historical variation.
+- Treat scenario combinations as scenarios, not calibrated probability
+  samples. Do not interpret their share above a threshold as an outbreak
+  probability without separate calibration.
+- Do not infer transmission or importation parameters from annual case counts
+  alone. Use external evidence for `importation_rate`, and report sensitivity
+  analyses when its value is uncertain.
 
-**Root Cause**:
-1. Annual frequency results in `recovery_lag = 0` (14 days ÷ 365 days ≈ 0)
-2. In incidence mode, everyone infected in year *t* recovers in the same year *t*
-3. This makes the recovery rate constant: `beta(t) = R/I = I/I = 1.0` (always)
-4. Similarly, infection and mortality rates become constant
-5. VAR cannot fit models on data with zero variance (constant rates)
+See the [Annual Surveillance Data section in the user guide](../USER_GUIDE.md#annual-surveillance-data)
+for an example workflow and validation recommendations.
 
-**Error Message**:
-```
-numpy.linalg.LinAlgError: N-th leading minor of the array is not positive definite
-```
+## What the Rates Mean for Annual and Monthly Incidence
 
-### Example of Problematic Code
+With a recovery lag of at most one period (annual 14/365, monthly 14/30),
+incidence data is modelled as period cohorts. The cases of period t are the
+infectious group for the step to t+1, and all of them leave `I` by then:
 
-```python
-import pandas as pd
-from dynasir import DataContainer, Model
+- `alpha_t = A_t * I_(t+1) / (I_t * S_t)` is new cases in the next period per
+  case, scaled by the susceptible share. It can exceed 1 and is forecast on the
+  log scale (`log_alpha`).
+- `gamma_t` is the share of the next period's cases that die, and
+  `beta = 1 - gamma` is derived rather than forecast.
+- `calculate_R0()` equals alpha, which is close to the growth ratio
+  `I_(t+1)/I_t`. With annual counts this is a ratio between successive years,
+  not a per-generation reproduction number; measles generations are about two
+  weeks long.
+- `results["I"]` is the simulated incidence of each period, comparable with
+  the input `I`.
+- Beta does not enter the cohort simulation, so the 27 SIRD scenarios contain
+  9 distinct results (alpha by gamma), each repeated for the three beta
+  levels. Medians and ranges are not affected. `forecast_R0()` returns alpha
+  in every scenario.
 
-# Annual measles incident data (WILL FAIL)
-data = pd.DataFrame({
-    'I': [220, 55, 667, 164, 81, 34, 12, 0, 0, 4, 18, 45, 103, 67, 89],
-    'D': [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
-    'N': [110_000_000] * 15
-}, index=pd.date_range('2010', periods=15, freq='YE'))
+The rate in row t describes the step from t to t+1. `Model(stop=...)` rebuilds
+the features from the data up to `stop`, so backtests do not use later
+observations, and the last training date is not used for fitting.
 
-# This combination will fail at VAR fitting
-container = DataContainer(data, mode='incidence', frequency='YE')
-model = Model(container, start='2010', stop='2020')
-model.create_model()
-model.fit_model()  # ❌ FAILS: LinAlgError
-```
+With deaths near zero, gamma is nearly constant. Constant rates are held
+fixed in the forecast and named in a warning, so a typical annual measles
+model forecasts `log_alpha` alone with a univariate autoregression.
 
-### What Works
+In DynaSIR 1.0.0 and earlier these rates were different: alpha was clipped to a constant,
+R0 tracked `I_t/I_(t+1)` (R0 > 1 before declines), the last training rate used
+the first forecast period, and scenarios coincided at the first step
+(#162-#166).
 
-✅ **DataContainer creation** - Works correctly
-✅ **Feature engineering** - All SIRD compartments calculated
-✅ **Model object creation** - No issues
-❌ **VAR model fitting** - **FAILS** due to constant rates
+## Zero-Case Periods
 
-### Recommended Solutions
+Rates divide by case counts, so periods with zero incident cases (common for
+eliminated diseases) make some rates undefined. `DataContainer` warns, lists
+the dates, and carries those rates forward from the previous period. Pass
+`incidence_offset` (for example 1) to add a constant to the case counts inside
+the rate formulas instead; the compartments are not changed. Report the offset
+used, since it affects the estimated rates (#167).
 
-#### Solution 1: Use Monthly or Weekly Data (Recommended)
+## Scenario Ranges Widen Quickly
 
-Monthly (`freq='ME'`) or weekly (`freq='W'`) data provides sufficient temporal resolution for VAR modeling while maintaining the incidence mode benefits.
+The scenarios combine the lower, point and upper forecast of each rate, and
+the cohort simulation multiplies the infection rate from step to step. The
+range between the lowest and highest scenario therefore grows roughly
+geometrically with the horizon, and the upper scenarios can reach implausible
+values within a few years. Report the median together with the range at each
+horizon, and do not read the extremes as plausible bounds.
 
-```python
-# Convert annual to monthly (recommended)
-# Option A: If you have monthly data available
-monthly_data = pd.DataFrame({
-    'I': monthly_incident_cases,  # Monthly incident cases
-    'D': cumulative_deaths,
-    'N': population
-}, index=pd.date_range('2010', periods=180, freq='ME'))
+## Daily and Weekly Incidence Data
 
-# Monthly + incidence works perfectly ✅
-container = DataContainer(monthly_data, mode='incidence', frequency='ME')
-model = Model(container, start='2010-01', stop='2020-12')
-model.create_model()
-model.fit_model(max_lag=6)  # ✅ Works! Rates vary over time
-model.forecast(steps=12)
-model.run_simulations()
-model.generate_result()
-```
+For a recovery lag longer than one period (daily data, lag 14; business-day
+data, lag 10; weekly data, lag 2), incidence mode keeps `I` as the period
+incidence and adds `I_active = C - C_lagged`, the cases of the last
+recovery-lag periods. The rates divide by `I_active`, `R = C_lagged - D` and
+`C = I_active + R + D`; the forecast reports `results["I"]` as incidence
+(comparable with the input) and `results["I_active"]` as the stock (#178).
+Weekly counts stay on the weekly index (#177). Alpha is forecast on the log
+scale, including when it exceeds 1, without treating the series as a
+one-period cohort (#185).
 
-**Why This Works**:
-- Monthly recovery lag = 0.5 months (14 days ÷ 30 days)
-- Recovery occurs in next period, creating time-varying rates
-- VAR can model the dynamics successfully
-
-#### Solution 2: Use Cumulative Mode with Annual Data
-
-If you only have annual data and want to use VAR, switch to cumulative mode (if your data represents cumulative totals).
-
-```python
-# Annual + cumulative works ✅
-annual_cumulative = pd.DataFrame({
-    'C': cumulative_cases,  # Cumulative, not incident
-    'D': cumulative_deaths,
-    'N': population
-}, index=pd.date_range('2010', periods=15, freq='YE'))
-
-container = DataContainer(annual_cumulative, mode='cumulative', frequency='YE')
-model = Model(container)
-model.create_model()
-model.fit_model(max_lag=2)  # ✅ May work with sufficient data
-```
-
-**Note**: Annual cumulative data with VAR still requires 20+ years of data due to small sample size.
-
-#### Solution 3: Use Alternative Forecasting Methods (Future)
-
-For annual incidence data, non-VAR forecasting methods are more appropriate:
-
-- **ARIMA**: Direct time series forecasting on incident cases
-- **Prophet**: Handles seasonality and trends
-- **Simple Exponential Smoothing**: For basic forecasting
-
-**Status**: These backends are planned for v0.10.0+ (see [OPTION_D_IMPLEMENTATION.md](../development/OPTION_D_IMPLEMENTATION.md))
-
-```python
-# Future API (v0.10.0+)
-model.fit_model(backend='arima', max_lag=3)  # Not yet available
-```
-
-### Frequency Recommendations by Data Type
-
-| Data Type | Frequency | Mode | VAR Compatible | Notes |
-|-----------|-----------|------|----------------|-------|
-| COVID-19 daily | `D` | `cumulative` | ✅ Yes | Ideal for VAR |
-| COVID-19 weekly | `W` | `cumulative` | ✅ Yes | Good for VAR |
-| Measles monthly | `ME` | `incidence` | ✅ Yes | **Recommended** |
-| Measles weekly | `W` | `incidence` | ✅ Yes | Good for VAR |
-| Measles annual | `YE` | `incidence` | ❌ **NO** | Use monthly instead |
-| Measles annual | `YE` | `cumulative` | ⚠️ Maybe | Need 20+ years |
-| Stock/trading | `B` | `cumulative` | ✅ Yes | Business days |
-
-### How to Check if Your Data Will Work
-
-```python
-from dynasir import DataContainer
-
-# Create container
-container = DataContainer(data, mode='incidence', frequency='YE')
-
-# Check rate variance (should be > 0 for VAR to work)
-rate_variance = container.data[['alpha', 'beta', 'gamma']].var()
-print(rate_variance)
-
-# If all variances are near zero (< 1e-10), VAR will fail
-if rate_variance.max() < 1e-10:
-    print("⚠️ WARNING: Constant rates detected!")
-    print("   VAR model fitting will fail.")
-    print("   Use monthly/weekly data or non-VAR backend.")
-```
-
-### Detection and Warnings
-
-The library will attempt to detect this situation and provide helpful warnings:
-
-```python
-# Planned for future versions
-2025-12-21 - WARNING - dynasir.data.frequency_handlers
-  AnnualFrequencyHandler with incidence mode may produce constant rates.
-  Consider using monthly (ME) or weekly (W) frequency for better VAR performance.
-```
-
-### Related Issues
-
-- **Issue #127**: AnnualFrequencyHandler verification
-- **Issue #128**: Complete measles workflow verification (identified limitation)
-- **Task 2**: Verification results documenting this limitation
-- **Option D**: Hybrid approach for addressing limitation
-
-### Additional Resources
-
-- [Verification Results](../development/VERIFICATION_RESULTS.md#task-2-complete-measles-workflow-128) - Root cause analysis
-- [Option D Implementation Plan](../development/OPTION_D_IMPLEMENTATION.md) - Future enhancements
-- [CLAUDE.md](../../CLAUDE.md) - Development guide with best practices
-
-### Summary
-
-**TL;DR**:
-- ❌ **Don't use**: Annual frequency + incidence mode + VAR
-- ✅ **Use instead**: Monthly/weekly frequency + incidence mode + VAR
-- ⚠️ **Or wait for**: v0.10.0+ with ARIMA/Prophet backends
-
-This is a mathematical limitation, not a bug. The infrastructure works correctly; VAR is simply not the right tool for this specific data combination.
-
----
-
-**Last Updated**: December 21, 2025
-**Version**: v0.9.1+
+- Beta is about one over the lag (for example 1/14 per day), because each
+  case stays in `I_active` for about `recovery_lag` periods.
+- In the first lag periods `C_lagged` is still zero, so `R` is negative and
+  the rates are extreme there. Those warm-up rows are left out of fitting
+  (#184).
+- With deaths reported as whole numbers, gamma is often zero and clipped.
+- Unlike annual and monthly cohorts, `R` is not clipped at zero, so that
+  `C = I_active + R + D` holds exactly.

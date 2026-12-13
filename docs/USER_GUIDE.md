@@ -1,7 +1,7 @@
 # DynaSIR User Guide
 
-**Version**: 0.10.0
-**Last Updated**: December 2025
+**Version**: 1.0.0
+**Last Updated**: November 2026
 
 ## Table of Contents
 
@@ -10,7 +10,7 @@
 3. [Data Preparation Guide](#data-preparation-guide)
 4. [Working with Different Data Frequencies](#working-with-different-data-frequencies)
 5. [Incidence Mode (v0.9.0+)](#incidence-mode-v090)
-6. [Annual Surveillance Data Workaround](#annual-surveillance-data-workaround)
+6. [Annual Surveillance Data](#annual-surveillance-data)
 7. [Best Practices](#best-practices)
 8. [Troubleshooting](#troubleshooting)
 9. [Additional Resources](#additional-resources)
@@ -40,7 +40,7 @@ model = Model(container, start="2020-03-01", stop="2020-12-31")
 model.create_model()
 model.fit_model(max_lag=10)
 model.forecast(steps=30)
-model.run_simulations(n_jobs=None)
+model.run_simulations()
 model.generate_result()
 ```
 
@@ -48,7 +48,7 @@ model.generate_result()
 - **Data Type**: Weekly incident cases or cumulative
 - **Pattern**: Seasonal outbreaks with clear cyclical patterns
 - **Frequency**: Weekly observations
-- **Note**: Weekly data works well natively in v0.8.0
+- **Note**: Weekly data is kept at its native weekly index, on any weekday anchor (e.g. `W-MON`)
 
 **3. Vaccine-Preventable Diseases (with vaccination data)**
 - **Data Type**: Cases, deaths, AND vaccination coverage
@@ -79,10 +79,10 @@ DynaSIR may not be suitable for:
 - **Alternative**: Consider simpler statistical models or SIR-only approaches
 
 ### ✅ Annual Data (v0.10.0+)
-- **Status**: Fully supported with fractional recovery lag fix
+- **Status**: Supported, including incidence mode, with a fractional recovery lag
 - **How**: Annual frequency uses 14/365 years (0.0384) instead of integer 0
 - **Works with**: Both cumulative and incidence modes
-- **Example**: Measles annual surveillance (1980-2024) now production-ready
+- **Caution**: Technical support does not guarantee useful forecasts; short annual series can have flat medians and widening scenario ranges.
 
 ### ❌ Non-Infectious Diseases
 - **Limitation**: Diseases without transmission dynamics
@@ -150,7 +150,8 @@ container = DataContainer(data, window=1)  # window=1 for pre-cumulated data
 | Frequency | Code | Status | Notes |
 |-----------|------|--------|-------|
 | Daily | `D` | ✅ Native | Preferred, most tested |
-| Weekly | `W` | ✅ Native | Works well, set `window=1` |
+| Business day | `B` | ✅ Native | Weekends are not added; recovery lag = 10 business days |
+| Weekly | `W` | ✅ Native | Any weekday anchor (`W-MON`, `W-SUN`, ...); smoothing window capped at 3 |
 | Monthly | `M` | ✅ Native | Recovery lag = 14/30 months (0.47) |
 | Annual | `Y` | ✅ Native | Recovery lag = 14/365 years (0.0384) - v0.10.0+ |
 
@@ -174,33 +175,36 @@ weekly_data = pd.DataFrame({
     'C': cumulative_cases,
     'D': cumulative_deaths,
     'N': population
-}, index=pd.date_range('2020-01-01', periods=52, freq='W'))
+}, index=pd.date_range('2020-01-06', periods=52, freq='W-MON'))  # Mondays
 
 container = DataContainer(weekly_data, window=1)  # No smoothing needed
 ```
 
-### Monthly Data → Daily Forecast → Monthly Output
+Weekly data keeps its own rows and weekday anchor, and forecasts continue on
+the same weekday. The recovery lag is 2 weeks, and smoothing windows above 3
+weeks are capped at 3 (with a warning).
+
+### Monthly Data
+
+Monthly data stays on its monthly index. Forecast in months, then aggregate
+if you want a coarser series.
 
 ```python
-# Load monthly data (will be reindexed to daily internally)
-import warnings
-with warnings.catch_warnings():
-    warnings.filterwarnings("ignore", message=".*FREQUENCY MISMATCH.*")
-    container = DataContainer(monthly_data, window=1)
+# Monthly data stays monthly (no reindexing to daily)
+container = DataContainer(monthly_data, window=1, frequency='ME')
 
-# Forecast in daily resolution
-model = Model(container, start="2020-01", stop="2021-12")
+model = Model(container, start="2020-01-31", stop="2021-12-31")
 model.create_model()
 model.fit_model(max_lag=3)
-model.forecast(steps=365)  # 1 year
-model.run_simulations(n_jobs=None)
+model.forecast(steps=12)  # 12 months
+model.run_simulations()
 model.generate_result()
 
-# Aggregate back to monthly
-monthly_forecast = model.aggregate_forecast(
-    "C", 
-    target_frequency="M",
-    aggregate_func="last",  # End-of-month value
+# Aggregate to years
+annual_forecast = model.aggregate_forecast(
+    "C",
+    target_frequency="Y",
+    aggregate_func="last",  # End-of-year value
     methods=["mean", "median"]
 )
 ```
@@ -209,13 +213,13 @@ monthly_forecast = model.aggregate_forecast(
 
 ## Annual Surveillance Data
 
-**✅ v0.10.0**: Native annual frequency now fully supported with fractional recovery lag fix.
+**v0.10.0+** supports annual frequency natively, including incidence mode, with a fractional recovery lag. This fixes a model-fitting limitation; it does not establish predictive skill. With only a few dozen annual observations, VAR forecasts may be unstable or uninformative.
 
 ### What Changed in v0.10.0
 
-The critical fix enables annual frequency with incidence mode:
+The recovery lag is fractional rather than rounded to zero:
 - **Recovery lag**: Changed from integer 0 to float 0.0384 (14 days / 365 days)
-- **Result**: VAR models can now fit without LinAlgError
+- **Result**: Annual incidence VAR models can fit without the former constant-rate failure
 - **Compatibility**: 100% backward compatible with existing code
 
 ### Recommended Workflow (v0.10.0+)
@@ -232,8 +236,8 @@ annual_data = pd.DataFrame({
     "N": [330000000] * 40,                                # Population
 }, index=pd.date_range("1980", periods=40, freq="YE"))  # Year-end
 
-# 2. Create container with incidence mode (v0.10.0+)
-container = DataContainer(annual_data, mode='incidence', window=3)
+# 2. Create container with incidence mode (annual data is not smoothed)
+container = DataContainer(annual_data, mode='incidence', frequency='YE')
 
 # 3. Create model and forecast - works natively with annual frequency!
 model = Model(container, start="1990", stop="2015")
@@ -244,36 +248,74 @@ model.run_simulations(n_jobs=1)
 model.generate_result()
 
 # 4. Results are already in annual frequency - no aggregation needed!
-print(model.results['I'])  # Incident cases forecast
-#             mean     median  lower|lower|lower  ...
-# 2016-12-31  89.3     85.2    45.1              ...
-# 2017-12-31  103.7    98.4    52.3              ...
+print(model.results['I'])  # Annual incident cases forecast
+print(model.calculate_R0())  # About I(t+1)/I(t): a year-to-year ratio
+# Forecast values depend on the input data and model fit.
 ```
 
 ### Key Improvements in v0.10.0
 
 **1. Fractional Recovery Lag**
 ```python
-# Annual frequency: recovery_lag = 14/365 = 0.0384 years (not 0!)
-# Monthly frequency: recovery_lag = 14/30 = 0.47 months (not 0!)
+# Annual frequency: recovery_lag = 14/365 = 0.0384 years
+# Monthly frequency: recovery_lag = 14/30 = 0.47 months
 ```
 
-**2. No More LinAlgError**
+**2. Resolves the former annual-incidence fitting failure**
 ```python
-# v0.9.x: Annual + incidence → constant beta → LinAlgError
-# v0.10.0: Annual + incidence → variable beta → VAR fits successfully ✅
+# v0.9.x: Annual + incidence could produce constant rates and fail VAR fitting.
+# v0.10.0+: Fractional recovery lag removes that specific failure mode.
+# A successful fit does not imply an informative or accurate forecast.
 ```
 
-**3. Production-Ready Workflow**
+**3. Native annual workflow**
 ```python
-# Measles surveillance example
-container = DataContainer(measles_data, mode='incidence', window=3)
-model = Model(container)  # Native annual frequency support
+container = DataContainer(measles_data, mode='incidence', frequency='YE')
+model = Model(container)
 model.create_model()
-model.fit_model(max_lag=3)  # 3-year lags
-model.forecast(steps=5)     # 5-year forecast
-# No reindexing, no aggregation needed!
+model.fit_model(max_lag=3)
+model.forecast(steps=5)
+# No reindexing or aggregation is needed; validate forecast skill separately.
 ```
+
+**4. Period-cohort rates (next release)**
+
+Annual and monthly incidence is modelled as period cohorts: each period's
+cases are the infectious group for the step to the next period. The infection
+rate is estimated from the data, R0 rises before outbreaks, `results['I']` is
+period incidence, and `Model(stop=...)` uses no data after `stop`. Zero-case
+periods raise a warning; `DataContainer(..., incidence_offset=1)` keeps the
+rates defined. See [Known Limitations](user-guide/known-limitations.md).
+
+### Short Annual Series: Validate Before Interpreting
+
+There is no universal minimum number of annual observations that guarantees a
+useful VAR forecast. A few dozen points can be enough for the model to fit, but
+not enough to estimate stable dynamics; results depend on variation, missingness,
+lag selection, and forecast horizon. A flat median with a widening scenario
+range is a warning of weakly informative output, not evidence that an outbreak
+is unlikely. `generate_result()` logs a warning when the median infected
+forecast is flat despite variation in the historical series.
+
+Before using annual forecasts:
+
+- Compare rolling-origin forecasts with simple baselines (such as persistence
+  and a trailing median) at the same horizons.
+- Inspect the median and scenario spread at each horizon; do not rely on a
+  single fitted forecast or reproduction-number estimate.
+- Report the number of usable annual observations and failed fits. Do not treat
+  a successful VAR fit as validation.
+
+The scenario columns enumerate combinations of rate confidence levels; they
+are not calibrated probability samples. The fraction of scenarios exceeding a
+case threshold can be reported as a scenario share, but must not be described
+as a probability unless separately calibrated against out-of-sample outcomes.
+
+`importation_rate` adds an external force of infection to the model. It is not
+estimated from the case series. Set it using independent importation or travel
+surveillance evidence where available, and otherwise compare explicitly stated
+values as sensitivity scenarios rather than selecting a value to produce a
+desired outbreak forecast.
 
 ---
 
@@ -298,7 +340,7 @@ model.forecast(steps=5)     # 5-year forecast
 - Start with `max_lag=10` for initial exploration
 - Use AIC for lag selection: `model.fit_model(max_lag=10, ic="aic")`
 - Forecast reasonable horizons (30-90 days for daily data)
-- Use parallel simulations: `n_jobs=None` (auto-detect CPUs)
+- Keep the default sequential simulations; parallel workers rarely pay off (see Slow Simulation Performance)
 
 ❌ **DON'T:**
 - Over-forecast (> 6 months ahead gets unreliable)
@@ -309,7 +351,8 @@ model.forecast(steps=5)     # 5-year forecast
 
 ✅ **DO:**
 - Use `mode='incidence'` for incident cases (e.g., measles)
-- Use `window=3` for smoothing annual data (3-year moving average)
+- Leave `window` unset: annual data is not smoothed, and a requested window is ignored with a warning
+- Pass `incidence_offset` when some years have zero cases, and report it
 - Set reasonable `max_lag` for annual frequency (2-4 years)
 - Verify fractional recovery lag is applied correctly
 
@@ -353,27 +396,30 @@ model = Model(container, start="2020-01-01", stop="2021-12-31")
 
 ### Slow Simulation Performance
 
-**Solution**: Enable parallel execution
+Simulations run sequentially by default. Each scenario (27 for SIRD, 81 for
+SIRDV) takes milliseconds, so starting worker processes usually costs more than
+it saves. On a 12-core Windows machine, 60-day forecasts took about 0.02 s (SIRD)
+and 0.05-0.08 s (SIRDV) sequentially, against about 5 s with one worker per CPU.
+Benchmark before switching parallel execution on.
+
 ```python
-# Auto-detect CPUs (4-7x speedup on multi-core)
-model.run_simulations(n_jobs=None)
-
-# Or specify cores
-model.run_simulations(n_jobs=4)
-
-# Sequential (slow, for debugging)
-model.run_simulations(n_jobs=1)
+model.run_simulations()          # Default: sequential
+model.run_simulations(n_jobs=4)  # Process pool with 4 workers
 ```
 
-On Windows, multiprocessing uses the `spawn` start method. Scripts that use
-parallel simulations must put the application entry point behind a `__main__`
-guard; otherwise child processes can re-import and re-run the script. In
-notebooks, interactive sessions, or scripts that cannot use this guard, run
-simulations with `n_jobs=1`.
+To make a process pool the default, set `PARALLEL_SIMULATIONS=true` (and
+optionally `N_SIMULATION_JOBS`) in the environment or a `.env` file.
+
+On Windows and macOS, worker processes are started with `spawn` and re-import
+the calling script. Scripts that request parallel execution must put the code
+that runs simulations behind a `__main__` guard; otherwise each worker re-runs
+the script's top-level code and fails. If the pool breaks, DynaSIR logs a
+warning and reruns the simulations sequentially. In notebooks and interactive
+sessions, keep the sequential default.
 
 ```python
 def main():
-    model.run_simulations()  # Parallel execution is safe inside the guarded entry point
+    model.run_simulations(n_jobs=4)
 
 
 if __name__ == "__main__":
@@ -436,8 +482,8 @@ data = pd.DataFrame({
     'N': [120_000_000] * 15
 }, index=dates)
 
-# Create container with incidence mode
-container = DataContainer(data, mode='incidence', window=3)
+# Create container with incidence mode (zero-case years: see incidence_offset)
+container = DataContainer(data, mode='incidence', frequency='YE', incidence_offset=1)
 
 # Standard workflow (no changes!)
 model = Model(container)
@@ -447,21 +493,29 @@ model.forecast(steps=5)
 model.run_simulations(n_jobs=1)
 model.generate_result()
 
-# Results include both I and C
-print(model.results['I'])  # Incident (can vary)
-print(model.results['C'])  # Cumulative (monotonic)
+# Results include I (period incidence), I_active (active infections) and C
+print(model.results['I'])         # Incident cases per period (can vary)
+print(model.results['I_active'])  # Currently infected
+print(model.results['C'])         # Cumulative (monotonic)
 ```
 
 ### How It Works
 
 1. **Data Processing:**
    - Incidence mode: `I` preserved, `C = cumsum(I)` generated
-   - Cumulative mode: `C` preserved, `I = diff(C)` generated
+   - Cumulative mode: `C` preserved, `I = C - C_lagged` (active infections) generated
 
 2. **Feature Engineering:**
-   - Same SIRD compartments for both modes
-   - Same rate formulas: `alpha`, `beta`, `gamma`
-   - Same VAR forecasting approach
+   - In incidence mode `I` is always period incidence, and `I_active` is the
+     active-infection stock that the rates divide by:
+     - annual and monthly data (recovery lag of at most one period): each
+       period's cases are the infectious cohort, so `I_active = I`;
+     - daily, business-day and weekly data: `I_active = C - C_lagged`, the
+       cases of the last recovery-lag periods, exactly as cumulative mode's `I`.
+   - `C = I_active + R + D` in every row; forecasts report `I` as incidence
+     and `I_active` as the stock. Aggregate `I` with `sum` and `I_active`
+     with `mean` or `last`.
+   - Same VAR forecasting approach in both modes
 
 3. **Mode Propagation:**
    ```python
@@ -491,7 +545,7 @@ print("C monotonic:", all(container.data['C'].diff() >= 0))
 
 ### See Also
 
-- **Notebook**: `examples/notebooks/07_incidence_mode_measles.ipynb`
+- **Notebook**: `examples/notebooks/06_incidence_mode_measles.ipynb`
 - **Tests**: `tests/integration/test_incidence_mode_workflow.py`
 
 ---

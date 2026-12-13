@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -15,6 +16,7 @@ from dynasir.core.config import get_settings
 from ..analysis.evaluation import evaluate_forecast as _evaluate_forecast
 from ..analysis.visualization import visualize_results as _visualize_results
 from ..core.constants import COMPARTMENTS, FORECASTING_LEVELS, LOGIT_RATIOS
+from ..data.features import get_forecast_columns
 from ..data.preprocessing import reindex_data
 from .base import BaseModel, SIRDModelMixin
 from .forecasting.orchestrator import ForecastingOrchestrator
@@ -78,7 +80,7 @@ class Model(BaseModel, SIRDModelMixin):
         >>> model.create_model()
         >>> model.fit_model(max_lag=10)
         >>> model.forecast(steps=30)
-        >>> model.run_simulations(n_jobs=None)
+        >>> model.run_simulations()
         >>> model.generate_result()
 
         **Measles with incidence mode:**
@@ -207,39 +209,71 @@ class Model(BaseModel, SIRDModelMixin):
         self.forecaster_name = forecaster
         self.forecaster_kwargs = forecaster_kwargs
 
-        # Reindex data (frequency-aware - skip reindexing for non-daily data)
-        if hasattr(data_container, "frequency") and data_container.frequency in (
-            "ME",
-            "YE",
+        # Rates use forward differences, so features built on the full series
+        # would give the row at `stop` the next period's data. Rebuild the
+        # features from the raw data up to `stop` (#164).
+        training_container = (
+            data_container.up_to(stop)
+            if hasattr(data_container, "up_to")
+            else data_container
+        )
+        self.training_container = training_container
+
+        # Keep every non-daily frequency on its own grid. Reindexing weekly
+        # or quarterly data to daily repeats each count on many rows.
+        native_frequencies = ("B", "W", "ME", "QE", "YE")
+        if (
+            hasattr(data_container, "frequency")
+            and data_container.frequency in native_frequencies
         ):
-            # For monthly/annual: just slice by date range, no reindexing
             freq_to_use = data_container.frequency
             logging.debug(f"Using frequency-aware reindexing: {freq_to_use}")
             self.data = reindex_data(
-                data_container.data,
+                training_container.data,
                 start,
                 stop,
                 freq=freq_to_use,
                 warn_on_mismatch=False,
+                fill=self.mode != "incidence",
             )
         else:
-            # For daily/weekly or when no frequency info: use default (daily reindexing)
-            self.data = reindex_data(data_container.data, start, stop)
+            # Daily, or no frequency info: complete daily range
+            self.data = reindex_data(
+                training_container.data,
+                start,
+                stop,
+                fill=self.mode != "incidence",
+            )
 
-        # Select only logit ratios that exist in the data (SIRD vs SIRDV)
-        available_logit_ratios = [r for r in LOGIT_RATIOS if r in self.data.columns]
-        self.logit_ratios_values = self.data[available_logit_ratios].values
+        # Transformed rates to forecast: logit rates, or for period-cohort
+        # incidence data log alpha and logit gamma (beta = 1 - gamma)
+        # Cohort semantics are a property of the recovery lag, not of whether
+        # alpha is stored as log_alpha. Weekly incidence uses log_alpha and
+        # still forecasts beta on its own (#185).
+        self.cohort = bool(getattr(data_container, "cohort", False))
+        available_logit_ratios = get_forecast_columns(
+            self.data.columns, cohort=self.cohort
+        )
+        # The rate in row t is the step from t to t+1; the last row's step
+        # leaves the training window, so it is not used for fitting (#164, #165).
+        # The first ceil(lag) rows are a recovery warm-up when the lag is
+        # longer than one period: the lagged cumulative is still zero there
+        # and the rates are not usable (#184).
+        fit_rates = self._rates_for_fitting(
+            self.data[available_logit_ratios], data_container, start
+        )
+        self.logit_ratios_values = fit_rates.values
+        self.fit_index = fit_rates.index
         self.active_logit_ratios = available_logit_ratios  # Store for later use
 
         # Detect vaccination presence
         self.has_vaccination = "logit_delta" in available_logit_ratios
 
         # Log model type detection
-        n_rates = len(available_logit_ratios)
-        model_type = "SIRDV" if n_rates == 4 else "SIRD"
+        model_type = "SIRDV" if self.has_vaccination else "SIRD"
         logging.info(
-            f"Model initialized with {n_rates} rates ({model_type} mode), "
-            f"forecaster='{forecaster}'"
+            f"Model initialized with {len(available_logit_ratios)} forecast rates "
+            f"({model_type} mode), forecaster='{forecaster}'"
         )
 
         # Forecasting component - use orchestrator for multi-backend support
@@ -250,6 +284,7 @@ class Model(BaseModel, SIRDModelMixin):
             active_logit_ratios=available_logit_ratios,
             backend=forecaster,
             frequency=self.data.index.freqstr or data_container.frequency,
+            rate_index=self.fit_index,
         )
         if self.steps_to_forecast is not None:
             self.var_forecasting.steps_to_forecast = self.steps_to_forecast
@@ -257,6 +292,33 @@ class Model(BaseModel, SIRDModelMixin):
         # Results and simulation attributes (set during model execution)
         self.results: Optional[Box] = None
         self.simulation_engine: Optional[EpidemicSimulation] = None
+
+    def _rates_for_fitting(self, rates: pd.DataFrame, data_container, start):
+        """Drop the recovery warm-up and the last row, whose step is out of sample."""
+        handler = getattr(data_container, "handler", None)
+        lag = handler.get_recovery_lag() if handler is not None else 0
+        warmup = math.ceil(lag) if lag and lag > 1 else 0
+        raw_index = getattr(getattr(data_container, "raw_data", None), "index", None)
+        if (
+            warmup
+            and raw_index is not None
+            and len(raw_index) > warmup
+            and isinstance(raw_index, pd.DatetimeIndex)
+        ):
+            warmup_end = raw_index[warmup - 1]
+            kept = rates.loc[rates.index > warmup_end]
+            if len(kept) < len(rates):
+                start_ts = None if start is None else pd.Timestamp(start)
+                if start_ts is None or start_ts <= warmup_end:
+                    warnings.warn(
+                        f"The first {warmup} period(s), through "
+                        f"{pd.Timestamp(warmup_end).date()}, are the recovery-lag "
+                        "warm-up. Their rates are excluded from fitting.",
+                        UserWarning,
+                        stacklevel=3,
+                    )
+            rates = kept
+        return rates.iloc[:-1]
 
     @property
     def logit_ratios_model(self):
@@ -377,7 +439,7 @@ class Model(BaseModel, SIRDModelMixin):
 
             # Adjust max_lag if it exceeds available data
             # VAR needs roughly max_lag * n_equations observations, so be very conservative
-            available_obs = len(self.data)
+            available_obs = len(self.logit_ratios_values)
             # Rule: max_lag should leave at least 20 observations for stable covariance
             # With 3 rates: each lag costs ~3 df, so (available - 20) / 3 / 2 (additional safety)
             max_allowed_lag = max(1, (available_obs - 20) // 6)
@@ -472,6 +534,7 @@ class Model(BaseModel, SIRDModelMixin):
             self.forecasting_box,
             self.forecasting_interval,
             importation_rate=self.importation_rate,
+            cohort=self.cohort,
         )
 
     def forecast_logit_ratios(self, steps: Optional[int] = None, **kwargs) -> None:
@@ -492,11 +555,13 @@ class Model(BaseModel, SIRDModelMixin):
         """
         Run epidemic simulations based on forecasted rates.
 
-        This method supports both sequential and parallel execution modes for improved performance.
+        Runs sequentially by default. A process pool (n_jobs > 1) rarely pays off because each
+        scenario takes milliseconds; on Windows and macOS it also requires an
+        ``if __name__ == "__main__":`` guard in scripts. See ``EpidemicSimulation.run_simulations``.
 
         Args:
             n_jobs: Number of parallel jobs to use:
-                - None: Use config default (auto-detect CPU count if PARALLEL_SIMULATIONS=True)
+                - None: Use the configured default (sequential unless PARALLEL_SIMULATIONS=True)
                 - 1: Sequential execution
                 - >1: Parallel execution with specified number of workers
 
@@ -505,7 +570,7 @@ class Model(BaseModel, SIRDModelMixin):
             ValueError: If n_jobs < 1
 
         Examples:
-            >>> model.run_simulations()  # Use config default
+            >>> model.run_simulations()  # Configured default (sequential)
             >>> model.run_simulations(n_jobs=1)  # Force sequential
             >>> model.run_simulations(n_jobs=4)  # Use 4 parallel workers
         """
@@ -549,14 +614,12 @@ class Model(BaseModel, SIRDModelMixin):
                 "C",
                 "S",
                 "I",
+                "I_active",
                 "R",
                 "D",
-                "alpha",
-                "beta",
-                "gamma",
             ]
             if self.has_vaccination:
-                initial_state_keys.extend(["V", "delta"])
+                initial_state_keys.append("V")
 
             initial_state = {
                 k: float(last_hist[k])
@@ -589,6 +652,9 @@ class Model(BaseModel, SIRDModelMixin):
                 "window": self.window,
                 "steps_to_forecast": self.steps_to_forecast,
                 "has_vaccination": self.has_vaccination,
+                "mode": self.mode,
+                "cohort": self.cohort,
+                "importation_rate": self.importation_rate,
                 "forecaster": self.forecaster_name,  # Include backend in cache key
                 "forecaster_kwargs": self.forecaster_kwargs,  # Include config in cache key
                 "interval": [d.strftime("%Y-%m-%d") for d in self.forecasting_interval],
@@ -716,6 +782,12 @@ class Model(BaseModel, SIRDModelMixin):
 
         Notes:
             - Calculated from historical data rates (alpha, beta, gamma)
+            - The value at date t describes the step from t to t+1, so the last
+              training date (whose step leaves the training window) is excluded
+            - For period-cohort incidence data (annual or monthly incidence),
+              beta + gamma = 1 and R₀(t) = α(t), which is close to the growth
+              ratio I(t+1)/I(t). With annual counts it is a ratio between
+              successive years, not a per-generation reproduction number.
             - Use forecast_R0() for forecasted reproduction numbers
             - High variability in R₀ reflects changing interventions and behavior
         """
@@ -726,9 +798,10 @@ class Model(BaseModel, SIRDModelMixin):
                 f"Missing required columns for R₀ calculation: {missing_cols}"
             )
 
-        alpha = self.data["alpha"]
-        beta = self.data["beta"]
-        gamma = self.data["gamma"]
+        complete_steps = self.data.iloc[:-1]
+        alpha = complete_steps["alpha"]
+        beta = complete_steps["beta"]
+        gamma = complete_steps["gamma"]
 
         R0 = alpha / (beta + gamma)
         R0.name = "R0"
@@ -793,9 +866,10 @@ class Model(BaseModel, SIRDModelMixin):
             scenario_forecasting_box,
             self.forecasting_interval,
             importation_rate=scenario_importation,
+            cohort=self.cohort,
         )
 
-        # Run simulation (using default/auto n_jobs)
+        # Run simulation with the configured default n_jobs
         temp_simulation.run_simulations(n_jobs=None)
         temp_simulation.generate_result()
 
@@ -834,6 +908,9 @@ class Model(BaseModel, SIRDModelMixin):
             - Each column represents a different scenario combination
             - Use mean(axis=1) to get average R₀ across scenarios
             - Uncertainty in R₀ reflects uncertainty in underlying rates
+            - For period-cohort incidence data beta = 1 - gamma, so R₀ equals
+              alpha in every scenario; the beta and gamma levels in the column
+              names do not change the value
         """
         if not hasattr(self, "forecasting_box") or self.forecasting_box is None:
             raise ValueError(
@@ -842,15 +919,20 @@ class Model(BaseModel, SIRDModelMixin):
             )
 
         R0_forecasts = {}
+        cohort = getattr(self, "cohort", False)
 
         for alpha_level in FORECASTING_LEVELS:
             for beta_level in FORECASTING_LEVELS:
                 for gamma_level in FORECASTING_LEVELS:
                     alpha = self.forecasting_box["alpha"][alpha_level]
+                    scenario = f"{alpha_level}|{beta_level}|{gamma_level}"
+                    if cohort:
+                        # beta + gamma = 1 for each cohort; independent beta
+                        # and gamma levels would not add up to one
+                        R0_forecasts[scenario] = alpha.copy()
+                        continue
                     beta = self.forecasting_box["beta"][beta_level]
                     gamma = self.forecasting_box["gamma"][gamma_level]
-
-                    scenario = f"{alpha_level}|{beta_level}|{gamma_level}"
                     R0_forecasts[scenario] = alpha / (beta + gamma)
 
         result = pd.DataFrame(R0_forecasts, index=self.forecasting_interval)
@@ -879,11 +961,11 @@ class Model(BaseModel, SIRDModelMixin):
         results at coarser frequency (e.g., annual cases from daily model).
 
         Args:
-            compartment_code: Compartment to aggregate (C, I, R, D, V)
+            compartment_code: Compartment to aggregate (C, I, I_active, R, D, V)
             target_frequency: Target frequency ('W', 'M', 'Y')
             aggregate_func: Aggregation function:
-                - 'sum': Sum values (for incident cases, deaths)
-                - 'mean': Average values (for prevalence)
+                - 'sum': Sum values (for incident cases: ``I`` in incidence mode)
+                - 'mean': Average values (for prevalence, e.g. ``I_active``)
                 - 'last': Last value in period (for cumulative totals)
                 - 'max': Maximum value (for peak detection)
                 - 'min': Minimum value
@@ -967,8 +1049,17 @@ class Model(BaseModel, SIRDModelMixin):
                 f"Must be one of {list(agg_funcs.keys())}"
             )
 
-        # If target frequency matches source, skip resampling
-        if modern_source_freq and modern_source_freq == modern_target_freq:
+        # If target frequency matches source, skip resampling. Compare base codes
+        # so that anchored forms ('W-MON', 'YE-DEC') match 'W' and 'YE';
+        # resampling 'W-MON' results with 'W' would move them onto Sundays.
+        from dynasir.data.frequency_handlers import base_frequency_code
+
+        def _base(freq):
+            return base_frequency_code(freq) or freq
+
+        if modern_source_freq and _base(modern_source_freq) == _base(
+            modern_target_freq
+        ):
             aggregated = daily_results.copy()
         else:
             resampler = daily_results.resample(modern_target_freq)
