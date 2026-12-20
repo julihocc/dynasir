@@ -17,7 +17,8 @@ are capped at ``S(t)``, and removals are capped at ``I(t)``.
 
 from __future__ import annotations
 
-from typing import Tuple
+from collections import deque
+from typing import Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -35,14 +36,22 @@ def simulate_sird_guarded(
     gamma_seq: np.ndarray,
     mixing_mode: str = "active_pool",
     guard_nonneg: bool = True,
+    waning_rate: float = 0.0,
+    r_immune0: Optional[float] = None,
+    death_kernel: Optional[Sequence[float]] = None,
+    recent_new_cases: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Integrate the discrete SIRD recursion from one state over ``H`` steps.
 
     Input: the state ``(S, I, R, D)`` at the origin, the population ``N``
     (used only when ``mixing_mode="total_pop"``), and rate sequences of
-    length ``H``. Output: arrays ``S, I, R, D`` of length ``H`` for steps
-    ``1, ..., H`` (the origin state is not included). With
-    ``guard_nonneg=False`` the unguarded recursion of DynaSIR 1.0.0 is used.
+    length ``H``. Optional ``waning_rate`` moves ``waning_rate * R(t)`` back
+    into ``S(t)`` each step while conserving ``S + I + R + D``; optional
+    ``death_kernel`` and ``recent_new_cases`` compute mortality-risk
+    prevalence ``I_death(t)`` from lagged new cases. Output: arrays
+    ``S, I, R, D`` of length ``H`` for steps ``1, ..., H`` (the origin state
+    is not included). With ``guard_nonneg=False`` the unguarded recursion of
+    DynaSIR 1.0.0 is used.
     """
     if mixing_mode not in MIXING_MODES:
         raise ValueError(
@@ -61,11 +70,32 @@ def simulate_sird_guarded(
     if not (np.isfinite(state).all() and np.isfinite(rates).all()):
         raise ValueError("The origin state and the rates must be finite")
 
+    dk_arr = (
+        np.asarray(death_kernel, dtype=float).reshape(-1)
+        if death_kernel is not None
+        else None
+    )
+    case_buf: Optional[deque] = None
+    if dk_arr is not None and len(dk_arr) > 0:
+        u_len = len(dk_arr)
+        hist = (
+            list(np.asarray(recent_new_cases, dtype=float).reshape(-1))
+            if recent_new_cases is not None
+            else []
+        )
+        if len(hist) < u_len:
+            hist = [0.0] * (u_len - len(hist)) + hist
+        else:
+            hist = hist[-u_len:]
+        case_buf = deque(hist, maxlen=u_len)
+
     S = np.zeros(steps + 1, dtype=float)
     I = np.zeros(steps + 1, dtype=float)  # noqa: E741 (compartment name)
     R = np.zeros(steps + 1, dtype=float)
     D = np.zeros(steps + 1, dtype=float)
     S[0], I[0], R[0], D[0] = float(s0), float(i0), float(r0), float(d0)
+    w_rate = max(0.0, min(1.0, float(waning_rate)))
+    r_imm = float(r0 if r_immune0 is None else r_immune0)
 
     for t in range(steps):
         s, i, r, d = S[t], I[t], R[t], D[t]
@@ -93,19 +123,29 @@ def simulate_sird_guarded(
                 else:
                     new_inf = 0.0
                 rem_r = b * i
-                rem_d = g * i
+                if case_buf is not None and dk_arr is not None:
+                    buf_arr = np.asarray(case_buf, dtype=float)
+                    # case_buf[-1] is lag 1, case_buf[0] is lag U
+                    i_death = float(np.dot(dk_arr, buf_arr[::-1]))
+                    rem_d = g * max(i_death, 0.0)
+                else:
+                    rem_d = g * i
                 rem_sum = rem_r + rem_d
                 if rem_sum > i:
                     f = i / rem_sum
                     rem_r *= f
                     rem_d *= f
-            S[t + 1] = max(0.0, s - new_inf)
+            waning_flow = w_rate * r_imm
+            S[t + 1] = max(0.0, s - new_inf + waning_flow)
             i_next = (i - rem_r - rem_d) + new_inf
             if i_next < 0.0:
                 i_next = 0.0
             I[t + 1] = i_next
             R[t + 1] = r + rem_r
+            r_imm = max(0.0, r_imm + rem_r - waning_flow)
             D[t + 1] = d + rem_d
+            if case_buf is not None:
+                case_buf.append(new_inf)
         else:
             denom = float(n0) if mixing_mode == "total_pop" else (s + i)
             new_inf = (a * s * i / denom) if denom != 0.0 else 0.0

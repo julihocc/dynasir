@@ -38,12 +38,19 @@ raw ones; this matters when the data start in the middle of an epidemic.
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
+from ...data.frequency_handlers import base_frequency_code
 from ...data.preprocessing import preprocess_data
+from .observation import (
+    Stage1Config,
+    causal_delay_convolve,
+    causal_hampel_filter,
+    causal_weekday_factors,
+)
 from .transforms import EPS, bounded_logit
 
 # Relative tolerance below which the reconstructed active stock is zero.
@@ -85,31 +92,65 @@ def reconstruct_latent_rates(
     window: int,
     frequency: str,
     recovery_lag: int,
+    stage1_config: Optional[Stage1Config] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Reconstruct compartments and the latent rate frame used for fitting.
 
     Input: raw cumulative data ``C, D, N`` observed up to the forecast origin
     (every row is used, so truncate the data first), the smoothing window, the
     pandas frequency (for example ``"D"`` or ``"W-SUN"``) and the recovery lag
-    ``L`` in periods. Output: ``(stage1, fit_frame)``. ``stage1`` holds the
-    smoothed series with the compartments ``S, I, R, D, N, C``, their
-    forward differences, and the latent columns before any filling (``NaN``
-    where a rate is unobserved); its last row is the state at the origin.
-    ``fit_frame`` holds the latent columns ``log_alpha, rho, omega`` of the
-    rows used to fit the latent process (see the module docstring).
+    ``L`` in periods. Optional ``stage1_config`` enables causal Hampel spike
+    filtering, weekday seasonal adjustment, distributed recovery and death
+    delay kernels, and fixed-prior waning immunity. Output: ``(stage1, fit_frame)``.
     """
     _check_inputs(raw_data, recovery_lag)
     lag = int(recovery_lag)
 
+    work_raw = raw_data[list(_REQUIRED_COLUMNS)].copy()
+    origin_weekday_C: Optional[np.ndarray] = None
+    origin_weekday_D: Optional[np.ndarray] = None
+    if stage1_config is not None and (
+        stage1_config.hampel_window is not None or stage1_config.weekday_adjust
+    ):
+        for col in ("C", "D"):
+            vals = work_raw[col].to_numpy(dtype=float)
+            inc = np.empty_like(vals)
+            inc[0] = max(vals[0], 0.0)
+            inc[1:] = np.diff(vals)
+            if stage1_config.hampel_window is not None:
+                inc, _ = causal_hampel_filter(
+                    inc,
+                    window=int(stage1_config.hampel_window),
+                    n_sigmas=float(stage1_config.hampel_n_sigmas),
+                )
+            if stage1_config.weekday_adjust and base_frequency_code(frequency) == "D":
+                inc, factors = causal_weekday_factors(
+                    inc,
+                    work_raw.index,
+                    trailing_weeks=int(stage1_config.weekday_trailing_weeks),
+                )
+                if col == "C":
+                    origin_weekday_C = factors
+                else:
+                    origin_weekday_D = factors
+            work_raw[col] = np.cumsum(inc)
+
     df = preprocess_data(
-        raw_data[list(_REQUIRED_COLUMNS)], window=window, frequency=frequency
+        work_raw, window=window, frequency=frequency
     ).copy()
     if len(df) <= lag + 1:
         raise ValueError(
             f"The smoothed series has {len(df)} rows; at least recovery_lag + 2 = "
             f"{lag + 2} are needed"
         )
-    c_lag = df["C"].shift(lag).fillna(0.0)
+    if stage1_config is not None and stage1_config.recovery_kernel is not None:
+        rec_kernel = np.asarray(stage1_config.recovery_kernel, dtype=float)
+        c_lag = pd.Series(
+            causal_delay_convolve(df["C"].to_numpy(dtype=float), rec_kernel),
+            index=df.index,
+        )
+    else:
+        c_lag = df["C"].shift(lag).fillna(0.0)
 
     r_hat = (c_lag - df["D"]).clip(lower=0.0)
     i_raw = df["C"] - r_hat - df["D"]
@@ -121,9 +162,36 @@ def reconstruct_latent_rates(
     )
     df["R"] = r_hat
     df["I"] = i_hat
-    df["S"] = df["N"] - df["C"]
+    if stage1_config is not None and float(stage1_config.waning_rate) > 0.0:
+        w_rate = max(0.0, min(1.0, float(stage1_config.waning_rate)))
+        dr_back = np.diff(np.concatenate([[0.0], r_hat.to_numpy(dtype=float)]))
+        r_imm = np.zeros(len(df), dtype=float)
+        r_imm[0] = float(r_hat.iloc[0])
+        for t_idx in range(len(df) - 1):
+            r_imm[t_idx + 1] = max(
+                (1.0 - w_rate) * r_imm[t_idx] + max(dr_back[t_idx + 1], 0.0), 0.0
+            )
+        df["R_immune"] = pd.Series(r_imm, index=df.index)
+        df["S"] = (
+            df["N"] - df["I"] - df["R_immune"] - df["D"]
+        ).clip(lower=1.0)
+    else:
+        df["S"] = df["N"] - df["C"]
+
     for col in ("C", "S", "I", "R", "D"):
         df[f"d{col}"] = -df[col].diff(periods=-1)
+
+    if stage1_config is not None and stage1_config.death_kernel is not None:
+        dk = np.asarray(stage1_config.death_kernel, dtype=float)
+        c_arr = df["C"].to_numpy(dtype=float)
+        dc_back = np.empty_like(c_arr)
+        dc_back[0] = max(c_arr[0], 0.0)
+        dc_back[1:] = np.maximum(np.diff(c_arr), 0.0)
+        i_death_arr = causal_delay_convolve(dc_back, dk)
+        df["I_death"] = pd.Series(i_death_arr, index=df.index)
+        death_denom = df["I_death"].where(df["I_death"] > zero_tol, df["I"])
+    else:
+        death_denom = df["I"]
 
     denom = df["S"] + df["I"]
     valid_i = (df["I"] > 0.0) & (df["S"] > 0.0) & (denom > 0.0)
@@ -132,7 +200,7 @@ def reconstruct_latent_rates(
     with np.errstate(divide="ignore", invalid="ignore"):
         a_clean = ((denom * df["dC"]) / (df["S"] * df["I"])).where(valid_i)
         b_clean = (df["dR"] / df["I"]).where(valid_rem)
-        g_clean = (df["dD"] / df["I"]).where(valid_rem)
+        g_clean = (df["dD"] / death_denom).where(valid_rem & (death_denom > 0.0))
     a_clean = a_clean.replace([np.inf, -np.inf], np.nan)
     b_clean = b_clean.replace([np.inf, -np.inf], np.nan)
     g_clean = g_clean.replace([np.inf, -np.inf], np.nan)
@@ -159,4 +227,8 @@ def reconstruct_latent_rates(
     fit_frame = (
         latent.loc[latent.index > warmup_end].iloc[:-1].ffill(limit=lag).dropna()
     )
+    if origin_weekday_C is not None:
+        df.attrs["origin_weekday_C"] = origin_weekday_C
+    if origin_weekday_D is not None:
+        df.attrs["origin_weekday_D"] = origin_weekday_D
     return df, fit_frame
