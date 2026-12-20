@@ -175,6 +175,18 @@ Complete guide to working with annual surveillance data using Phase 1 workaround
 - ✅ Diseases with near-elimination status
 - ❌ Not needed for cumulative reporting (COVID-19, etc.)
 
+### 8. United States Measles Case Study (`#142`)
+**File:** `notebooks/measles_usa_case_study.ipynb`
+
+Real-world United States measles validation (`1980–2024`) combining annual incidence mode, `incidence_offset=1.0`, MCV1 coverage-based SIRDV, outbreak alert monitoring, and Monte Carlo probabilistic forecasting.
+
+### 9. Mexico Measles Case Study (`#142`)
+**File:** `notebooks/measles_mexico_case_study.ipynb`
+
+Real-world Mexico measles validation (`1980–2023`) demonstrating zero-case elimination handling, MCV1 coverage-based SIRDV herd immunity gap tracking, and reintroduction forecasting.
+
+See `VALIDATION_RESULTS_MEASLES.md` for full validation findings and preprocessing guidelines.
+
 ---
 
 ## Running the Examples

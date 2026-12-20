@@ -188,11 +188,25 @@ def add_logit_ratios(
     return data
 
 
+def _normalize_coverage_series(series: pd.Series, name: str) -> pd.Series:
+    """Normalize coverage values from [0, 1] or [0, 100] into [0, 1]."""
+    cleaned = series.fillna(0.0).astype(float)
+    if (cleaned < 0.0).any() or (cleaned > 100.0).any():
+        raise ValueError(
+            f"Coverage column '{name}' values must be in [0, 1] or [0, 100]."
+        )
+    if len(cleaned) > 0 and float(cleaned.max()) > 1.0:
+        cleaned = cleaned / 100.0
+    return cleaned.clip(lower=0.0, upper=1.0)
+
+
 def feature_engineering(
     data: pd.DataFrame,
     mode: str = "cumulative",
     handler=None,
     incidence_offset: float = 0.0,
+    coverage_based: bool = False,
+    waning_rate: float = 0.0,
 ) -> pd.DataFrame:
     """
     Perform feature engineering to create SIRD/SIRDV compartments and rate calculations.
@@ -221,17 +235,37 @@ def feature_engineering(
     """
     logging.debug(f"Feature engineering mode={mode}, columns={data.columns}")
 
+    if waning_rate < 0.0 or waning_rate >= 1.0:
+        raise ValueError(f"waning_rate must be in [0, 1), got {waning_rate!r}")
+
     # Create a copy to avoid modifying original
     engineered_data = data.copy()
 
     # Detect vaccination presence
-    has_vaccination = "V" in engineered_data.columns
+    has_vaccination = ("V" in engineered_data.columns) or (
+        coverage_based and "coverage_actual" in engineered_data.columns
+    )
     logging.debug(
         f"Vaccination detection: has_vaccination={has_vaccination}, columns={engineered_data.columns.tolist()}"
     )
 
-    # Fill missing vaccination data with zeros if present
-    if has_vaccination:
+    if has_vaccination and coverage_based:
+        cov_source = (
+            engineered_data["coverage_actual"]
+            if "coverage_actual" in engineered_data.columns
+            else engineered_data["V"]
+        )
+        engineered_data["coverage_actual"] = _normalize_coverage_series(
+            cov_source, "coverage_actual"
+        )
+        if "coverage_target" in engineered_data.columns:
+            engineered_data["coverage_target"] = _normalize_coverage_series(
+                engineered_data["coverage_target"], "coverage_target"
+            )
+        logging.info(
+            "Detected coverage-based vaccination data. Using coverage-based SIRDV model."
+        )
+    elif has_vaccination:
         engineered_data["V"] = engineered_data["V"].fillna(0)
         logging.info("Detected vaccination data (V column). Using SIRDV model.")
     else:
@@ -262,13 +296,22 @@ def feature_engineering(
         # CUMULATIVE MODE: C is cumulative cases (always increasing)
         # Calculate compartments from C
         engineered_data = _calculate_compartments_cumulative(
-            engineered_data, has_vaccination, settings, recovery_lag
+            engineered_data,
+            has_vaccination,
+            settings,
+            recovery_lag,
+            coverage_based=coverage_based,
         )
     elif mode == "incidence":
         # INCIDENCE MODE: I is incident cases (can vary)
         # Calculate compartments from I
         engineered_data = _calculate_compartments_incidence(
-            engineered_data, has_vaccination, settings, recovery_lag, cohort=cohort
+            engineered_data,
+            has_vaccination,
+            settings,
+            recovery_lag,
+            cohort=cohort,
+            coverage_based=coverage_based,
         )
     else:
         raise ValueError(f"Invalid mode: {mode}. Must be 'cumulative' or 'incidence'")
@@ -276,7 +319,12 @@ def feature_engineering(
     # Calculate epidemiological rates (same for both modes)
     offset = incidence_offset if mode == "incidence" else 0.0
     engineered_data = _calculate_rates(
-        engineered_data, has_vaccination, cohort=cohort, offset=offset
+        engineered_data,
+        has_vaccination,
+        cohort=cohort,
+        offset=offset,
+        coverage_based=coverage_based,
+        waning_rate=waning_rate,
     )
 
     # R0: Basic reproduction number
@@ -310,7 +358,11 @@ def feature_engineering(
 
 
 def _calculate_compartments_cumulative(
-    data: pd.DataFrame, has_vaccination: bool, settings, recovery_lag: float = None
+    data: pd.DataFrame,
+    has_vaccination: bool,
+    settings,
+    recovery_lag: float = None,
+    coverage_based: bool = False,
 ) -> pd.DataFrame:
     """
     Calculate SIRD compartments from cumulative cases C.
@@ -349,6 +401,11 @@ def _calculate_compartments_cumulative(
 
     # S: Susceptible population
     if has_vaccination:
+        if coverage_based:
+            max_vacc = (data["N"] - data["C"]).clip(lower=0.0)
+            data = data.assign(
+                V=(data["coverage_actual"] * data["N"]).clip(lower=0.0, upper=max_vacc)
+            )
         # SIRDV: S = N - C - V
         data = data.assign(S=data["N"] - data["C"] - data["V"])
     else:
@@ -380,6 +437,7 @@ def _calculate_compartments_incidence(
     settings,
     recovery_lag: float = None,
     cohort: bool = False,
+    coverage_based: bool = False,
 ) -> pd.DataFrame:
     """
     Calculate SIRD compartments from incident cases I.
@@ -411,7 +469,11 @@ def _calculate_compartments_incidence(
         # Rolling stock of the last `lag` periods, as in cumulative mode
         cumulative = data.drop(columns=["I"]).assign(C=incidence.cumsum())
         data = _calculate_compartments_cumulative(
-            cumulative, has_vaccination, settings, lag
+            cumulative,
+            has_vaccination,
+            settings,
+            lag,
+            coverage_based=coverage_based,
         )
         data = data.rename(columns={"I": ACTIVE_INFECTIONS, "dI": "dI_active"})
         # C - C_lagged leaves rounding error (about 1e-12) where no case is
@@ -439,6 +501,11 @@ def _calculate_compartments_incidence(
 
     # S: Susceptible population
     if has_vaccination:
+        if coverage_based:
+            max_vacc = (data["N"] - data["C"]).clip(lower=0.0)
+            data = data.assign(
+                V=(data["coverage_actual"] * data["N"]).clip(lower=0.0, upper=max_vacc)
+            )
         # SIRDV: S = N - C - V
         data = data.assign(S=data["N"] - data["C"] - data["V"])
     else:
@@ -473,6 +540,8 @@ def _calculate_rates(
     has_vaccination: bool,
     cohort: bool = False,
     offset: float = 0.0,
+    coverage_based: bool = False,
+    waning_rate: float = 0.0,
 ) -> pd.DataFrame:
     """
     Calculate epidemiological rates (alpha, beta, gamma, delta).
@@ -506,6 +575,16 @@ def _calculate_rates(
 
     # Delta: vaccination rate (SIRDV only)
     if has_vaccination:
-        data = data.assign(delta=data.dV / data.S)
+        if coverage_based and "coverage_target" in data.columns:
+            req_dv = (
+                (data["coverage_target"] - data["coverage_actual"]) * data["N"]
+                + waning_rate * data["V"]
+            ).clip(lower=0.0)
+        elif waning_rate > 0.0:
+            dv_raw = -data["V"].diff(periods=-1)
+            req_dv = (dv_raw + waning_rate * data["V"]).clip(lower=0.0)
+        else:
+            req_dv = data["dV"]
+        data = data.assign(delta=req_dv / data["S"])
 
     return data
