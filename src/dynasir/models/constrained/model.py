@@ -605,7 +605,7 @@ class ConstrainedSIRDModel:
             a, b, g = self._rates_from_latent(z)
 
             # Layer 1: stratified Stage 1 delay-kernel perturbation of origin state
-            row0_pool = [row0]
+            row0_pool = [(row0, int_kwargs)]
             if u_cfg.delay_rel_sd > 0.0 and len(self.raw_data) > self.recovery_lag + 3:
                 q_grid = np.linspace(-1.28, 1.28, 5)
                 for z_q in q_grid:
@@ -632,7 +632,17 @@ class ConstrainedSIRDModel:
                         )
                         r_q = st_q.iloc[-1]
                         if float(r_q["I"]) > 0.0:
-                            row0_pool.append(r_q)
+                            kw_q = dict(int_kwargs)
+                            if dk is not None:
+                                c_q = st_q["C"].to_numpy(dtype=float)
+                                dc_q = np.empty_like(c_q)
+                                dc_q[0] = max(c_q[0], 0.0)
+                                dc_q[1:] = np.maximum(np.diff(c_q), 0.0)
+                                kw_q["recent_new_cases"] = dc_q[-len(dk) :]
+                                kw_q["death_kernel_scale"] = float(
+                                    st_q.attrs.get("death_kernel_scale", 1.0)
+                                )
+                            row0_pool.append((r_q, kw_q))
                     except Exception:
                         pass
 
@@ -641,9 +651,9 @@ class ConstrainedSIRDModel:
                 for key in ("S", "I", "R", "D", "C", "new_cases", "new_deaths")
             }
             for j in range(int(n_paths)):
-                r_j = row0_pool[int(generator.integers(0, len(row0_pool)))]
+                r_j, kw_j = row0_pool[int(generator.integers(0, len(row0_pool)))]
                 single = _integrate(
-                    r_j, a[j : j + 1], b[j : j + 1], g[j : j + 1], **int_kwargs
+                    r_j, a[j : j + 1], b[j : j + 1], g[j : j + 1], **kw_j
                 )
                 for key in traj:
                     traj[key][j] = single[key][0]

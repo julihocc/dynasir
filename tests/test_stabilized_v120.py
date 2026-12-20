@@ -203,3 +203,29 @@ def test_death_kernel_denominator_consistency_and_constant_mode() -> None:
     np.testing.assert_allclose(pt_const["alpha"].to_numpy(), pt_const["alpha"].iloc[0])
     np.testing.assert_allclose(pt_const["beta"].to_numpy(), pt_const["beta"].iloc[0])
     np.testing.assert_allclose(pt_const["gamma"].to_numpy(), pt_const["gamma"].iloc[0])
+    # Step-1 continuity with death_kernel: new_deaths[0] == gamma[0] * I(t_0)
+    i0 = float(m_const.stage1.iloc[-1]["I"])
+    np.testing.assert_allclose(
+        float(pt_const["new_deaths"].iloc[0]),
+        float(pt_const["gamma"].iloc[0]) * i0,
+        rtol=1e-9,
+        atol=1e-9,
+    )
+
+
+def test_default_stage1_config_matches_v110_bit_for_bit() -> None:
+    raw = _synthetic_cumulative(110, freq="D")
+    st_none, fit_none = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14, stage1_config=None)
+    st_def, fit_def = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14, stage1_config=Stage1Config())
+    pd.testing.assert_frame_equal(st_none, st_def, check_exact=True)
+    pd.testing.assert_frame_equal(fit_none, fit_def, check_exact=True)
+
+    m_none = ConstrainedSIRDModel(raw, window=7, frequency="D", recovery_lag=14, max_lag=2).fit()
+    m_def = ConstrainedSIRDModel(
+        raw, window=7, frequency="D", recovery_lag=14, max_lag=2, stage1_config=Stage1Config()
+    ).fit()
+    pd.testing.assert_frame_equal(m_none.forecast(7), m_def.forecast(7), check_exact=True)
+    p_none = m_none.simulate(7, n_paths=20, seed=11)
+    p_def = m_def.simulate(7, n_paths=20, seed=11)
+    np.testing.assert_array_equal(p_none.new_cases, p_def.new_cases)
+    np.testing.assert_array_equal(p_none.new_deaths, p_def.new_deaths)
