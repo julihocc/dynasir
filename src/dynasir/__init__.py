@@ -3,23 +3,31 @@
 This package provides tools for modeling and analyzing epidemic data using
 discrete SIRD/SIRDV models combined with time series analysis.
 
+v1.3.0 Highlights:
+- Outbreak detection (detect_outbreaks), Model.monitor_outbreaks, and
+  visualize_outbreaks alert overlays
+- Outbreak-specific evaluation metrics (OUTBREAK_METRICS, calculate_outbreak_metrics)
+- Monte Carlo probabilistic forecasting (Model.forecast_probabilistic,
+  PredictivePaths.outbreak_summary, vectorized simulate_monte_carlo)
+- Coverage-based SIRDV with waning immunity and Model.calculate_herd_immunity_gap
+- Enhanced formatting utilities (format_count_axis, use_professional_style) and
+  real-world United States and Mexico measles case studies
+
+v1.2.0 Highlights:
+- Stabilized ConstrainedSIRDModel.stabilized() pipeline: causal Stage 1 Hampel
+  filter, weekday adjustment, Erlang-4 kernels, and fixed-prior waning
+- Equilibrium-anchored damped Bayesian VAR with Lenza-Primiceri shock scaling,
+  three-layer Monte Carlo propagation, Conformal PID Control, quantile-median
+  ensemble, and hierarchical multilevel pooling
+
 v1.1.0 Highlights:
-- ConstrainedSIRDModel (dynasir.models.constrained): the forecaster evaluated in
-  the DynaSIR manuscript, with beta + gamma < 1 by construction, guarded
-  reconstruction and recursion, and VAR Monte Carlo predictive paths
+- ConstrainedSIRDModel (dynasir.models.constrained): stick-breaking removal
+  rates (beta + gamma < 1), guarded reconstruction and recursion, and VAR
+  Monte Carlo predictive paths
 - dynasir.analysis.intervals: conformal and CQR intervals, interval score,
-  weighted interval score and coverage
-- Model is unchanged by these additions
+  weighted interval score, and coverage
 
-v1.0.0 Highlights (rename from epydemics):
-- Official package name is dynasir on PyPI
-- Publication-ready reporting tools (ModelReport class)
-- Markdown/LaTeX export and 300-600 DPI figures
-- Comprehensive summary statistics and forecast evaluation
-- Model comparison utilities
-- Fractional recovery lag fix and native multi-frequency support
-
-Version: 1.1.0
+Version: 1.3.0
 """
 
 import logging
@@ -77,7 +85,7 @@ from .models.constrained import ConstrainedSIRDModel
 from .models.sird import Model
 from .utils.transformations import prepare_for_logit_function
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 __author__ = "Juliho David Castillo Colmenares"
 __email__ = "juliho.colmenares@gmail.com"
 
