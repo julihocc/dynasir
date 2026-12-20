@@ -213,3 +213,146 @@ def empirical_coverage(lower: ArrayLike, upper: ArrayLike, obs: ArrayLike) -> fl
     if obs.size == 0:
         raise ValueError("No observations to score")
     return float(np.mean((obs >= lower) & (obs <= upper)))
+
+
+def weighted_conformal_quantile(
+    scores: ArrayLike, weights: ArrayLike, alpha: float
+) -> float:
+    """Non-exchangeable weighted conformal quantile (Barber et al., 2023).
+
+    Normalizes weights ``w_j in [0, 1]`` by ``1 + sum_j w_j`` with point mass
+    ``1 / (1 + sum_j w_j)`` at ``+inf``, returning the smallest score whose
+    cumulative normalized weight reaches ``1 - alpha``.
+    """
+    _check_alpha(alpha)
+    s = _no_nan("scores", scores).reshape(-1)
+    w = _no_nan("weights", weights).reshape(-1)
+    if len(s) != len(w):
+        raise ValueError("scores and weights must have equal length")
+    if len(s) == 0:
+        return math.inf
+    if np.any(w < 0.0):
+        raise ValueError("weights must be non-negative")
+    total_w = float(np.sum(w))
+    if total_w <= 0.0:
+        return math.inf
+    denom = total_w + 1.0
+    if total_w / denom < 1.0 - float(alpha):
+        return math.inf
+    order = np.argsort(s, kind="mergesort")
+    cum_w = np.cumsum(w[order]) / denom
+    idx = int(np.searchsorted(cum_w, 1.0 - float(alpha) - 1e-12, side="left"))
+    idx = min(idx, len(order) - 1)
+    return float(s[order[idx]])
+
+
+def weighted_cqr_interval(
+    lower: float,
+    upper: float,
+    calib_lower: ArrayLike,
+    calib_upper: ArrayLike,
+    calib_obs: ArrayLike,
+    weights: ArrayLike,
+    alpha: float,
+) -> Tuple[float, float]:
+    """Non-exchangeable weighted CQR interval on the ``log(1 + y)`` scale."""
+    cal = _calibration_arrays(
+        calib_lower=calib_lower,
+        calib_upper=calib_upper,
+        calib_obs=calib_obs,
+        weights=weights,
+    )
+    ly = _log1p_pos(cal["calib_obs"])
+    scores = np.maximum(
+        _log1p_pos(cal["calib_lower"]) - ly, ly - _log1p_pos(cal["calib_upper"])
+    )
+    q = weighted_conformal_quantile(scores, cal["weights"], alpha)
+    if not math.isfinite(q):
+        return 0.0, math.inf
+    lo_log = float(_log1p_pos(_no_nan("lower", lower))) - q
+    hi_log = float(_log1p_pos(_no_nan("upper", upper))) + q
+    if lo_log > hi_log:
+        lo_log = hi_log = 0.5 * (lo_log + hi_log)
+    return max(float(np.expm1(lo_log)), 0.0), max(float(np.expm1(hi_log)), 0.0)
+
+
+def conformal_pid_calibrate(
+    pred_lower: ArrayLike,
+    pred_upper: ArrayLike,
+    obs: ArrayLike,
+    origin_dates: Sequence,
+    target_dates: Sequence,
+    alpha: float,
+    decay: float = 0.90,
+    lr: float = 0.12,
+    ki: float = 0.04,
+    integral_cap: float = 1.5,
+    min_calib: int = 5,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Horizon-specific causal Conformal PID Control on ``log(1 + y)`` CQR scores.
+
+    Iterates sequentially over origins ``k = 0, ..., K - 1`` for one fixed
+    horizon step. At origin ``k``, only past forecasts with
+    ``target_dates[j] <= origin_dates[k]`` enter the scorecaster (exponentially
+    weighted conformal quantile) and the Proportional-Integral feedback state,
+    guaranteeing zero look-ahead leakage.
+    """
+    _check_alpha(alpha)
+    lo_arr = _no_nan("pred_lower", pred_lower).reshape(-1)
+    hi_arr = _no_nan("pred_upper", pred_upper).reshape(-1)
+    y_arr = _no_nan("obs", obs).reshape(-1)
+    n_obs = len(y_arr)
+    if not (
+        len(lo_arr) == len(hi_arr) == len(origin_dates) == len(target_dates) == n_obs
+    ):
+        raise ValueError("All Conformal PID inputs must have equal length")
+
+    orig_ts = pd.DatetimeIndex(pd.to_datetime(list(origin_dates)))
+    targ_ts = pd.DatetimeIndex(pd.to_datetime(list(target_dates)))
+
+    ly = _log1p_pos(y_arr)
+    l_lo = _log1p_pos(lo_arr)
+    l_hi = _log1p_pos(hi_arr)
+    scores = np.maximum(l_lo - ly, ly - l_hi)
+
+    cal_lo = np.empty(n_obs, dtype=float)
+    cal_hi = np.empty(n_obs, dtype=float)
+    err_hist = np.zeros(n_obs, dtype=float)
+    resolved = np.zeros(n_obs, dtype=bool)
+    p_state = 0.0
+    cum_err = 0.0
+
+    for k in range(n_obs):
+        origin_k = orig_ts[k]
+        # Update proportional-integral state from origins newly resolved by origin_k
+        for j in range(k):
+            if not resolved[j] and targ_ts[j] <= origin_k:
+                resolved[j] = True
+                miss = 1.0 if (y_arr[j] < cal_lo[j] or y_arr[j] > cal_hi[j]) else 0.0
+                err_hist[j] = miss
+                diff_err = miss - float(alpha)
+                p_state += float(lr) * diff_err
+                cum_err = float(
+                    np.clip(cum_err + diff_err, -integral_cap, integral_cap)
+                )
+
+        avail = np.where(resolved[:k])[0]
+        if len(avail) >= min_calib:
+            ages = (k - 1) - avail
+            weights = np.power(float(decay), ages)
+            q_hat = weighted_conformal_quantile(scores[avail], weights, alpha)
+            if not math.isfinite(q_hat):
+                q_hat = float(np.quantile(scores[avail], min(1.0 - float(alpha), 0.99)))
+            q_pid = q_hat + p_state + float(ki) * cum_err
+            lo_k = l_lo[k] - q_pid
+            hi_k = l_hi[k] + q_pid
+            if lo_k > hi_k:
+                lo_k = hi_k = 0.5 * (lo_k + hi_k)
+            cal_lo[k] = max(float(np.expm1(lo_k)), 0.0)
+            cal_hi[k] = max(float(np.expm1(hi_k)), 0.0)
+        else:
+            # Cold-start: preserve three-layer model interval while feedback initializes
+            cal_lo[k] = max(float(lo_arr[k]), 0.0)
+            cal_hi[k] = max(float(hi_arr[k]), cal_lo[k])
+
+    return cal_lo, cal_hi

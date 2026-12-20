@@ -34,18 +34,36 @@ import pandas as pd
 from statsmodels.tsa.ar_model import AutoReg
 
 from ..forecasting.var import VARForecaster
+from .observation import causal_hampel_filter
+from .transforms import bounded_inv_logit
 
 # Minimum sample standard deviation of a latent column that is modelled.
 MIN_LATENT_COL_STD = 1e-6
 
-VAR_PATHS = ("full_var", "partial_var", "autoreg", "constant")
+VAR_PATHS = ("full_var", "partial_var", "autoreg", "constant", "damped_bvar")
+
+
+@dataclasses.dataclass(frozen=True)
+class Stage2Config:
+    """Configuration for Stage 2 rate dynamics (default ``ols_aic`` matches v1.1.0)."""
+
+    mode: str = "ols_aic"
+    own_lag_mean: float = 0.65
+    minnesota_lambda1: float = 0.25
+    minnesota_lambda2: float = 0.50
+    minnesota_decay: float = 1.50
+    max_spectral_radius: float = 0.92
+    shock_threshold: Optional[float] = 3.0
+    anchor_window: int = 8
+    exog_l2_penalty: float = 2.0
+    exog_ar1_damping: float = 0.70
 
 
 @dataclasses.dataclass(frozen=True)
 class LatentProcess:
     """Fitted Stage 2 process of the latent rate transforms.
 
-    ``y(t) = intercept + sum_i coefs[i - 1] y(t - i) + u(t)`` with
+    ``y(t) = intercept + sum_i coefs[i - 1] y(t - i) + exog_term + u(t)`` with
     ``u(t) ~ N(0, sigma_u)`` on ``varying_cols``; every other column is held at
     ``const_values``. ``history`` holds the last ``k_ar`` observations of the
     varying columns (oldest first). ``lag_bound`` is the largest lag order the
@@ -62,6 +80,14 @@ class LatentProcess:
     var_path: str
     lag_bound: int
     _fitted: Any = dataclasses.field(default=None, repr=False, compare=False)
+    z_anchor: Optional[np.ndarray] = None
+    shock_scales: Optional[np.ndarray] = None
+    std_residuals: Optional[np.ndarray] = None
+    exog_coefs: Optional[np.ndarray] = None
+    exog_ar1: float = 0.0
+    exog_last: float = 0.0
+    exog_mean: float = 0.0
+    exog_std: float = 1.0
 
     @property
     def k_ar(self) -> int:
@@ -180,6 +206,9 @@ def forecast_latent_point(proc: LatentProcess, steps: int) -> np.ndarray:
             ar_fit.predict(start=n_obs, end=n_obs + steps - 1), dtype=float
         )
         out[:, var_pos[0]] = pred
+    elif proc.var_path == "damped_bvar":
+        sim0 = simulate_latent_paths(proc, steps=steps, n_paths=1, rng=None)[0]
+        out[:, var_pos] = sim0[:, var_pos]
     return out
 
 
@@ -252,10 +281,14 @@ def simulate_latent_paths(
         chol = covariance_factor(proc.sigma_u)
     hist = np.repeat(proc.history[None, :, :], n_paths, axis=0)  # (M, p, k)
     var_pos = [col_pos[c] for c in proc.varying_cols]
+    exog_val = float(proc.exog_last)
     for h in range(int(steps)):
         mean = np.repeat(proc.intercept[None, :], n_paths, axis=0)
         for lag in range(1, p + 1):
             mean = mean + hist[:, p - lag, :] @ proc.coefs[lag - 1].T
+        if proc.exog_coefs is not None:
+            mean = mean + (proc.exog_coefs * exog_val)[None, :]
+            exog_val = float(proc.exog_ar1) * exog_val
         if rng is None:
             y_new = mean
         else:
@@ -264,3 +297,252 @@ def simulate_latent_paths(
         if p > 0:
             hist = np.concatenate([hist[:, 1:, :], y_new[:, None, :]], axis=1)
     return out
+
+
+def companion_spectral_radius(coefs: np.ndarray) -> float:
+    """Maximum eigenvalue modulus of the companion matrix for lag blocks ``(p, k, k)``."""
+    arr = np.asarray(coefs, dtype=float)
+    if arr.size == 0:
+        return 0.0
+    p, k, _ = arr.shape
+    if p == 0 or k == 0:
+        return 0.0
+    comp = np.zeros((k * p, k * p), dtype=float)
+    for i in range(p):
+        comp[:k, i * k : (i + 1) * k] = arr[i]
+    if p > 1:
+        comp[k:, : k * (p - 1)] = np.eye(k * (p - 1), dtype=float)
+    eigs = np.linalg.eigvals(comp)
+    return float(np.max(np.abs(eigs))) if eigs.size else 0.0
+
+
+def enforce_spectral_radius(coefs: np.ndarray, max_radius: float = 0.92) -> np.ndarray:
+    """Damp lag blocks geometrically if companion spectral radius exceeds ``max_radius``."""
+    arr = np.asarray(coefs, dtype=float).copy()
+    if arr.size == 0:
+        return arr
+    radius = companion_spectral_radius(arr)
+    if radius > max_radius and radius > 0.0:
+        scale = float(max_radius) / float(radius)
+        for i in range(arr.shape[0]):
+            arr[i] *= scale ** (i + 1)
+    return arr
+
+
+def compute_equilibrium_anchor(
+    fit_frame: pd.DataFrame,
+    stage1: Optional[pd.DataFrame] = None,
+    anchor_window: int = 8,
+) -> Dict[str, float]:
+    """Compute the equilibrium target vector ``z_bar`` anchored at ``R_eff(t_0) = 1``."""
+    tail = fit_frame.iloc[-max(1, int(anchor_window)) :]
+    z_rho = float(np.median(tail["rho"].to_numpy(dtype=float)))
+    z_omega = float(np.median(tail["omega"].to_numpy(dtype=float)))
+    rho_bar = float(bounded_inv_logit(z_rho))
+    if stage1 is not None and not stage1.empty:
+        row0 = stage1.iloc[-1]
+        s0 = max(float(row0["S"]), 1.0)
+        i0 = max(float(row0["I"]), 0.0)
+        pool_ratio = (s0 + i0) / s0
+    else:
+        pool_ratio = 1.0
+    z_alpha = float(np.log(max(rho_bar, 1e-10) * pool_ratio))
+    return {"log_alpha": z_alpha, "rho": z_rho, "omega": z_omega}
+
+
+def estimate_shock_scales(
+    values: np.ndarray, threshold: Optional[float] = 3.0
+) -> np.ndarray:
+    """Causal Lenza-Primiceri shock-volatility scale ``s_t >= 1`` per row."""
+    arr = np.asarray(values, dtype=float)
+    n_obs = arr.shape[0]
+    scales = np.ones(n_obs, dtype=float)
+    if threshold is None or n_obs < 4:
+        return scales
+    diffs = np.diff(arr, axis=0)
+    for t in range(3, n_obs):
+        hist_d = diffs[:t]
+        med = np.median(hist_d, axis=0)
+        mad = np.median(np.abs(hist_d - med), axis=0)
+        robust_sd = np.maximum(1.4826 * mad, 0.05)
+        z_jump = np.max(np.abs(diffs[t - 1] - med) / robust_sd)
+        if z_jump > float(threshold):
+            scales[t] = float(z_jump / float(threshold))
+    return scales
+
+
+def fit_damped_latent_process(
+    fit_frame: pd.DataFrame,
+    max_lag: int,
+    stage1: Optional[pd.DataFrame] = None,
+    config: Optional[Stage2Config] = None,
+    exog: Optional[pd.Series] = None,
+) -> LatentProcess:
+    """Fit an equilibrium-anchored, Minnesota-damped BVAR with Lenza-Primiceri scaling."""
+    if fit_frame.empty:
+        raise ValueError("The latent fit frame is empty; no rate is observed.")
+    if not np.isfinite(fit_frame.to_numpy(dtype=float)).all():
+        raise ValueError("The latent fit frame must contain only finite values")
+    if int(max_lag) < 1:
+        raise ValueError(f"max_lag must be at least 1, got {max_lag}")
+
+    cfg = config if config is not None else Stage2Config(mode="damped_bvar")
+    cols = tuple(fit_frame.columns)
+    if cfg.mode == "constant":
+        const_values = {c: float(fit_frame[c].iloc[-1]) for c in cols}
+        return LatentProcess(
+            cols=cols,
+            varying_cols=(),
+            const_values=const_values,
+            intercept=np.empty(0),
+            coefs=np.empty((0, 0, 0)),
+            sigma_u=np.empty((0, 0)),
+            history=np.empty((0, 0)),
+            var_path="constant",
+            lag_bound=0,
+        )
+    col_std = fit_frame.std(ddof=1)
+    varying = tuple(
+        c for c in cols if np.isfinite(col_std[c]) and col_std[c] >= MIN_LATENT_COL_STD
+    )
+    anchor_map = compute_equilibrium_anchor(
+        fit_frame, stage1=stage1, anchor_window=cfg.anchor_window
+    )
+    const_values = {c: float(fit_frame[c].iloc[-1]) for c in cols if c not in varying}
+    n_rows, k = len(fit_frame), len(varying)
+    if k == 0:
+        return LatentProcess(
+            cols=cols,
+            varying_cols=varying,
+            const_values=const_values,
+            intercept=np.empty(0),
+            coefs=np.empty((0, 0, 0)),
+            sigma_u=np.empty((0, 0)),
+            history=np.empty((0, 0)),
+            var_path="constant",
+            lag_bound=1,
+            z_anchor=np.array([anchor_map[c] for c in cols], dtype=float),
+        )
+
+    lag_bound = min(int(max_lag), max(1, (n_rows - 3) // max(1, k)))
+    feasible = max(1, (n_rows - k - 1) // (k + 1))
+    lag_bound = min(lag_bound, feasible)
+    p = max(1, lag_bound)
+
+    values = fit_frame[list(varying)].to_numpy(dtype=float)
+    z_bar = np.array([anchor_map[c] for c in varying], dtype=float)
+    centered = values - z_bar[None, :]
+    shock_scales = estimate_shock_scales(values, threshold=cfg.shock_threshold)
+
+    # Optional causal exogenous series (aligned strictly <= fit_frame.index[-1])
+    use_exog = False
+    exog_std_series = np.zeros(n_rows, dtype=float)
+    exog_mean = 0.0
+    exog_std = 1.0
+    exog_ar1 = 0.0
+    exog_last = 0.0
+    if exog is not None and not exog.empty:
+        aligned = (
+            exog.reindex(fit_frame.index).ffill().fillna(0.0).to_numpy(dtype=float)
+        )
+        if np.std(aligned) >= 1e-8:
+            clamped, _ = causal_hampel_filter(
+                aligned, window=min(7, max(3, n_rows // 10))
+            )
+            exog_mean = float(np.mean(clamped))
+            exog_std = max(float(np.std(clamped, ddof=1)), 1e-6)
+            exog_std_series = (clamped - exog_mean) / exog_std
+            exog_last = float(exog_std_series[-1])
+            if n_rows >= 4:
+                x0 = exog_std_series[:-1]
+                x1 = exog_std_series[1:]
+                denom_x = float(np.dot(x0, x0)) + 1.0
+                exog_ar1 = float(
+                    np.clip(np.dot(x0, x1) / denom_x, 0.0, cfg.exog_ar1_damping)
+                )
+            use_exog = True
+
+    n_eff = n_rows - p
+    if n_eff < 2:
+        p = 1
+        n_eff = n_rows - 1
+    y_mat = centered[p:]
+    w_row = 1.0 / (shock_scales[p:] ** 2)
+    x_blocks = [centered[p - i : n_rows - i] for i in range(1, p + 1)]
+    if use_exog:
+        x_blocks.append(exog_std_series[p - 1 : n_rows - 1, None])
+    x_mat = np.hstack(x_blocks)
+
+    # Equation-wise residual scale estimates for Minnesota cross-variable scaling
+    sigma_eq = np.maximum(np.std(np.diff(centered, axis=0), axis=0, ddof=1), 1e-3)
+    coefs = np.zeros((p, k, k), dtype=float)
+    exog_coefs = np.zeros(k, dtype=float) if use_exog else None
+    wx = x_mat * w_row[:, None]
+    xtwx = wx.T @ x_mat
+
+    alpha_idx = varying.index("log_alpha") if "log_alpha" in varying else -1
+    for eq in range(k):
+        n_feat = x_mat.shape[1]
+        prior_mean = np.zeros(n_feat, dtype=float)
+        prior_prec = np.zeros(n_feat, dtype=float)
+        for lag_i in range(1, p + 1):
+            offset = (lag_i - 1) * k
+            decay = float(lag_i) ** float(cfg.minnesota_decay)
+            for j in range(k):
+                idx = offset + j
+                if j == eq:
+                    if lag_i == 1:
+                        prior_mean[idx] = float(cfg.own_lag_mean)
+                    sd_prior = float(cfg.minnesota_lambda1) / decay
+                else:
+                    sd_prior = (
+                        float(cfg.minnesota_lambda1)
+                        * float(cfg.minnesota_lambda2)
+                        * float(sigma_eq[eq])
+                        / (decay * float(sigma_eq[j]))
+                    )
+                prior_prec[idx] = 1.0 / max(sd_prior**2, 1e-10)
+        if use_exog:
+            # Exogenous covariate enters primarily the transmission equation
+            prior_prec[-1] = float(cfg.exog_l2_penalty) if eq == alpha_idx else 1e6
+        lhs = xtwx + np.diag(prior_prec)
+        rhs = wx.T @ y_mat[:, eq] + prior_prec * prior_mean
+        sol = np.linalg.solve(lhs, rhs)
+        for lag_i in range(1, p + 1):
+            coefs[lag_i - 1, eq, :] = sol[(lag_i - 1) * k : lag_i * k]
+        if use_exog and exog_coefs is not None:
+            exog_coefs[eq] = float(sol[-1]) if eq == alpha_idx else 0.0
+
+    coefs = enforce_spectral_radius(coefs, max_radius=float(cfg.max_spectral_radius))
+    sum_coefs = np.sum(coefs, axis=0)
+    intercept = (np.eye(k) - sum_coefs) @ z_bar
+
+    pred_centered = np.zeros_like(y_mat)
+    for lag_i in range(1, p + 1):
+        pred_centered += centered[p - lag_i : n_rows - lag_i] @ coefs[lag_i - 1].T
+    if use_exog and exog_coefs is not None:
+        pred_centered += exog_std_series[p - 1 : n_rows - 1, None] * exog_coefs[None, :]
+    resid = y_mat - pred_centered
+    std_resid = resid / shock_scales[p:, None]
+    sigma_u = (std_resid.T @ std_resid) / max(n_eff - 1, 1)
+    history = values[n_rows - p :]
+
+    return LatentProcess(
+        cols=cols,
+        varying_cols=varying,
+        const_values=const_values,
+        intercept=intercept,
+        coefs=coefs,
+        sigma_u=sigma_u,
+        history=history,
+        var_path="damped_bvar",
+        lag_bound=int(p),
+        z_anchor=np.array([anchor_map[c] for c in cols], dtype=float),
+        shock_scales=shock_scales,
+        std_residuals=std_resid,
+        exog_coefs=exog_coefs,
+        exog_ar1=exog_ar1,
+        exog_last=exog_last,
+        exog_mean=exog_mean,
+        exog_std=exog_std,
+    )

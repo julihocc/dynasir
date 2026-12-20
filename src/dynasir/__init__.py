@@ -60,7 +60,7 @@ from .models.constrained import ConstrainedSIRDModel
 from .models.sird import Model
 from .utils.transformations import prepare_for_logit_function
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __author__ = "Juliho David Castillo Colmenares"
 __email__ = "juliho.colmenares@gmail.com"
 
