@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-20
+
 ### Added
 - **Visualization Utilities (`#66`):** Added `format_count_axis`, `use_professional_style` context manager, `format_time_axis` empty/single-date guards, `compare_scenarios` axes/non-blocking support, enriched `Model` docstrings, and `tests/unit/analysis/test_formatting.py`.
 - **Outbreak-Specific Evaluation Metrics (`#109`):** Added `OUTBREAK_METRICS`, `calculate_outbreak_metrics`, and optional `outbreak_threshold` / `outbreak_method` support in `evaluate_forecast` and `Model.evaluate_forecast`.
@@ -14,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Probabilistic Forecasting (`#110`):** Added `dynasir.analysis.probabilistic` (`compute_outbreak_probability`, `compute_outbreak_size_quantiles`, `compute_time_to_elimination`), `PredictivePaths.outbreak_summary`, vectorized `EpidemicSimulation.simulate_monte_carlo` with multiprocessing support, and `Model.forecast_probabilistic`.
 - **Coverage-Based SIRDV with Waning Immunity (`#112`):** Added `coverage_based` (`[0, 1]` and `[0, 100]` normalization, `coverage_target`), `waning_rate` ($V \to S$ immunity loss), and `Model.calculate_herd_immunity_gap` across `DataContainer`, `feature_engineering`, `EpidemicSimulation`, and `Model`.
 - **Real-World Measles Validation (`#142`):** Updated `examples/validation_usa_measles_real_data.py`, added `examples/notebooks/measles_usa_case_study.ipynb`, `examples/notebooks/measles_mexico_case_study.ipynb`, `examples/VALIDATION_RESULTS_MEASLES.md`, and `tests/integration/test_real_world_measles_validation.py`.
+
+## [1.2.0] - 2026-12-19
+
+### Added
+- **Stabilized Stage 1 and Stage 2 Forecasting (`#196`, `#197`, Zenodo DOI `10.5281/zenodo.25454427`):** Added `ConstrainedSIRDModel.stabilized()` with causal Stage 1 Hampel filtering, weekday seasonal adjustment, discrete Gamma (Erlang-4) recovery and death kernels, fixed-prior waning immunity, equilibrium-anchored damped Bayesian VAR with Lenza-Primiceri shock-volatility scaling, three-layer Monte Carlo uncertainty propagation, Conformal Proportional-Integral-Derivative Control (`conformal_pid_intervals`), quantile-median ensembling, and hierarchical multilevel pooling (`mlVAR`).
 
 ## [1.1.0] - 2026-12-13
 
