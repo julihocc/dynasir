@@ -77,6 +77,7 @@ def _integrate(
     waning_rate: float = 0.0,
     death_kernel: Optional[Sequence[float]] = None,
     recent_new_cases: Optional[Sequence[float]] = None,
+    death_kernel_scale: float = 1.0,
 ) -> Dict[str, np.ndarray]:
     """Integrate rate paths of shape (M, H) from the origin state."""
     n_paths, steps = alpha.shape
@@ -102,6 +103,7 @@ def _integrate(
             r_immune0=r_imm0,
             death_kernel=death_kernel,
             recent_new_cases=recent_new_cases,
+            death_kernel_scale=death_kernel_scale,
         )
         c_pt = i_pt + r_pt + d_pt
         out["S"][j] = s_pt
@@ -336,7 +338,10 @@ class ConstrainedSIRDModel:
             )
         self.stage1 = stage1
         self.fit_frame = fit_frame
-        if self.stage2_config is not None and self.stage2_config.mode == "damped_bvar":
+        if self.stage2_config is not None and self.stage2_config.mode in (
+            "damped_bvar",
+            "constant",
+        ):
             self.process = fit_damped_latent_process(
                 fit_frame,
                 self.max_lag,
@@ -397,6 +402,11 @@ class ConstrainedSIRDModel:
             "waning_rate": float(self.stage1_config.waning_rate),
             "death_kernel": dk,
             "recent_new_cases": recent_cases,
+            "death_kernel_scale": float(
+                self.stage1.attrs.get("death_kernel_scale", 1.0)
+            )
+            if self.stage1 is not None
+            else 1.0,
         }
 
     def forecast(self, steps: int, reseasonalize: bool = True) -> pd.DataFrame:

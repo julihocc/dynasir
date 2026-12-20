@@ -162,3 +162,44 @@ def test_hierarchical_mlvar_bottom_up() -> None:
         p_fc["A"]["new_cases"].to_numpy() + p_fc["B"]["new_cases"].to_numpy(),
         rtol=1e-10,
     )
+
+
+def test_death_kernel_denominator_consistency_and_constant_mode() -> None:
+    raw = _synthetic_cumulative(110, freq="D")
+    cfg = Stage1Config(
+        hampel_window=7,
+        recovery_kernel=tuple(make_erlang_kernel(14.0, 4).tolist()),
+        death_kernel=tuple(make_erlang_kernel(18.0, 4).tolist()),
+        waning_rate=0.002,
+    )
+    st1, fit_df = reconstruct_latent_rates(
+        raw, window=7, frequency="D", recovery_lag=14, stage1_config=cfg
+    )
+    # Stick-breaking removal fraction must use the same I(t) denominator for dR and dD
+    valid = (st1["I"] > 0.0) & ~(st1["I"].shift(-1) == 0.0)
+    expected_gamma = (st1["dD"] / st1["I"]).where(valid)
+    actual_rho = 1.0 / (1.0 + np.exp(-st1["rho"]))
+    actual_omega = 1.0 / (1.0 + np.exp(-st1["omega"]))
+    actual_gamma = actual_rho * actual_omega
+    mask = expected_gamma.notna() & st1["omega"].notna() & (expected_gamma > 1e-9)
+    np.testing.assert_allclose(
+        actual_gamma[mask].to_numpy(),
+        expected_gamma[mask].to_numpy(),
+        rtol=1e-6,
+        atol=1e-9,
+    )
+
+    m_const = ConstrainedSIRDModel(
+        raw,
+        window=7,
+        frequency="D",
+        recovery_lag=14,
+        max_lag=2,
+        stage1_config=cfg,
+        stage2_config=Stage2Config(mode="constant"),
+    ).fit()
+    assert m_const.var_path == "constant"
+    pt_const = m_const.forecast(7, reseasonalize=False)
+    np.testing.assert_allclose(pt_const["alpha"].to_numpy(), pt_const["alpha"].iloc[0])
+    np.testing.assert_allclose(pt_const["beta"].to_numpy(), pt_const["beta"].iloc[0])
+    np.testing.assert_allclose(pt_const["gamma"].to_numpy(), pt_const["gamma"].iloc[0])

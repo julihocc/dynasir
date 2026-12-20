@@ -189,9 +189,17 @@ def reconstruct_latent_rates(
         dc_back[1:] = np.maximum(np.diff(c_arr), 0.0)
         i_death_arr = causal_delay_convolve(dc_back, dk)
         df["I_death"] = pd.Series(i_death_arr, index=df.index)
-        death_denom = df["I_death"].where(df["I_death"] > zero_tol, df["I"])
-    else:
-        death_denom = df["I"]
+        buf_hist = dc_back[-len(dk) :]
+        if len(buf_hist) < len(dk):
+            buf_hist = np.concatenate([np.zeros(len(dk) - len(buf_hist)), buf_hist])
+        i_death_origin = float(np.dot(dk, buf_hist[::-1]))
+        i_origin = float(df["I"].iloc[-1])
+        tol_origin = float(zero_tol.iloc[-1])
+        df.attrs["death_kernel_scale"] = (
+            float(i_origin / i_death_origin)
+            if (i_origin > 0.0 and i_death_origin > tol_origin)
+            else 1.0
+        )
 
     denom = df["S"] + df["I"]
     valid_i = (df["I"] > 0.0) & (df["S"] > 0.0) & (denom > 0.0)
@@ -200,7 +208,7 @@ def reconstruct_latent_rates(
     with np.errstate(divide="ignore", invalid="ignore"):
         a_clean = ((denom * df["dC"]) / (df["S"] * df["I"])).where(valid_i)
         b_clean = (df["dR"] / df["I"]).where(valid_rem)
-        g_clean = (df["dD"] / death_denom).where(valid_rem & (death_denom > 0.0))
+        g_clean = (df["dD"] / df["I"]).where(valid_rem)
     a_clean = a_clean.replace([np.inf, -np.inf], np.nan)
     b_clean = b_clean.replace([np.inf, -np.inf], np.nan)
     g_clean = g_clean.replace([np.inf, -np.inf], np.nan)

@@ -40,6 +40,7 @@ def simulate_sird_guarded(
     r_immune0: Optional[float] = None,
     death_kernel: Optional[Sequence[float]] = None,
     recent_new_cases: Optional[Sequence[float]] = None,
+    death_kernel_scale: float = 1.0,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Integrate the discrete SIRD recursion from one state over ``H`` steps.
 
@@ -127,7 +128,7 @@ def simulate_sird_guarded(
                     buf_arr = np.asarray(case_buf, dtype=float)
                     # case_buf[-1] is lag 1, case_buf[0] is lag U
                     i_death = float(np.dot(dk_arr, buf_arr[::-1]))
-                    rem_d = g * max(i_death, 0.0)
+                    rem_d = g * max(float(death_kernel_scale) * i_death, 0.0)
                 else:
                     rem_d = g * i
                 rem_sum = rem_r + rem_d

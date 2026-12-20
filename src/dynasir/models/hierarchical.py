@@ -286,6 +286,9 @@ class HierarchicalLatentVAR:
                 r_immune0=r_imm0,
                 death_kernel=dk,
                 recent_new_cases=recent_cases,
+                death_kernel_scale=float(
+                    ent.stage1.attrs.get("death_kernel_scale", 1.0)
+                ),
             )
             c_pt = i_pt + r_pt + d_pt
             idx = make_forecast_index(

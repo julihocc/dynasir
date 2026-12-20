@@ -392,6 +392,19 @@ def fit_damped_latent_process(
 
     cfg = config if config is not None else Stage2Config(mode="damped_bvar")
     cols = tuple(fit_frame.columns)
+    if cfg.mode == "constant":
+        const_values = {c: float(fit_frame[c].iloc[-1]) for c in cols}
+        return LatentProcess(
+            cols=cols,
+            varying_cols=(),
+            const_values=const_values,
+            intercept=np.empty(0),
+            coefs=np.empty((0, 0, 0)),
+            sigma_u=np.empty((0, 0)),
+            history=np.empty((0, 0)),
+            var_path="constant",
+            lag_bound=0,
+        )
     col_std = fit_frame.std(ddof=1)
     varying = tuple(
         c for c in cols if np.isfinite(col_std[c]) and col_std[c] >= MIN_LATENT_COL_STD
