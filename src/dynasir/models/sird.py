@@ -6,19 +6,31 @@ import logging
 import math
 import warnings
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
+import numpy as np
 import pandas as pd
 from box import Box
+from scipy.stats import norm
 
 from dynasir.core.config import get_settings
 
+from ..analysis.detection import detect_outbreaks
 from ..analysis.evaluation import evaluate_forecast as _evaluate_forecast
-from ..analysis.visualization import visualize_results as _visualize_results
+from ..analysis.probabilistic import (
+    DEFAULT_PROBABILISTIC_QUANTILES,
+    summarize_probabilistic_paths,
+)
+from ..analysis.visualization import (
+    visualize_outbreaks as _visualize_outbreaks,
+    visualize_results as _visualize_results,
+)
 from ..core.constants import COMPARTMENTS, FORECASTING_LEVELS, LOGIT_RATIOS
 from ..data.features import get_forecast_columns
 from ..data.preprocessing import reindex_data
+from ..utils.transformations import logistic_function
 from .base import BaseModel, SIRDModelMixin
+from .constrained.latent import covariance_factor
 from .forecasting.orchestrator import ForecastingOrchestrator
 from .simulation import EpidemicSimulation, _warn_if_flat_median_incidence_forecast
 from .var_forecasting import VARForecasting  # Keep for backward compat
@@ -123,6 +135,9 @@ class Model(BaseModel, SIRDModelMixin):
         forecaster: str = "var",
         importation_rate: float = 0.0,
         steps_to_forecast: Optional[int] = None,
+        coverage_based: Optional[bool] = None,
+        waning_rate: Optional[float] = None,
+        herd_threshold: Optional[float] = None,
         **forecaster_kwargs,
     ):
         """
@@ -204,6 +219,26 @@ class Model(BaseModel, SIRDModelMixin):
             steps_to_forecast if steps_to_forecast is not None else days_to_forecast
         )
         self.importation_rate = importation_rate
+        self.coverage_based = (
+            bool(coverage_based)
+            if coverage_based is not None
+            else bool(getattr(data_container, "coverage_based", False))
+        )
+        resolved_waning = (
+            float(waning_rate)
+            if waning_rate is not None
+            else float(getattr(data_container, "waning_rate", 0.0))
+        )
+        if resolved_waning < 0.0 or resolved_waning >= 1.0:
+            raise ValueError(f"waning_rate must be in [0, 1), got {resolved_waning!r}")
+        self.waning_rate = resolved_waning
+        if herd_threshold is not None and (
+            herd_threshold <= 0.0 or herd_threshold > 1.0
+        ):
+            raise ValueError(
+                f"herd_threshold must be in (0, 1], got {herd_threshold!r}"
+            )
+        self.herd_threshold = herd_threshold
 
         # Forecasting configuration
         self.forecaster_name = forecaster
@@ -217,6 +252,25 @@ class Model(BaseModel, SIRDModelMixin):
             if hasattr(data_container, "up_to")
             else data_container
         )
+        if (
+            self.coverage_based
+            != bool(getattr(training_container, "coverage_based", False))
+            or self.waning_rate
+            != float(getattr(training_container, "waning_rate", 0.0))
+        ) and hasattr(training_container, "raw_data"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                training_container = type(training_container)(
+                    training_container.raw_data,
+                    window=getattr(training_container, "_requested_window", None),
+                    mode=training_container.mode,
+                    frequency=training_container.frequency,
+                    incidence_offset=getattr(
+                        training_container, "incidence_offset", 0.0
+                    ),
+                    coverage_based=self.coverage_based,
+                    waning_rate=self.waning_rate,
+                )
         self.training_container = training_container
 
         # Keep every non-daily frequency on its own grid. Reindexing weekly
@@ -292,6 +346,7 @@ class Model(BaseModel, SIRDModelMixin):
         # Results and simulation attributes (set during model execution)
         self.results: Optional[Box] = None
         self.simulation_engine: Optional[EpidemicSimulation] = None
+        self.outbreak_alerts: Optional[pd.DataFrame] = None
 
     def _rates_for_fitting(self, rates: pd.DataFrame, data_container, start):
         """Drop the recovery warm-up and the last row, whose step is out of sample."""
@@ -342,7 +397,7 @@ class Model(BaseModel, SIRDModelMixin):
             **kwargs: Backend-specific creation parameters (forwarded to backend)
 
         Examples:
-            >>> from dynasir import Model, process_data_from_owid
+            >>> from dynasir import DataContainer, Model, process_data_from_owid
             >>> raw = process_data_from_owid("OWID_WRL")
             >>> container = DataContainer(raw, window=7)
             >>>
@@ -350,9 +405,9 @@ class Model(BaseModel, SIRDModelMixin):
             >>> model = Model(container, start="2020-03-01", stop="2020-12-31")
             >>> model.create_model()
             >>>
-            >>> # Prophet backend
-            >>> model = Model(container, forecaster="prophet")
-            >>> model.create_model()
+            >>> # Prophet backend with seasonality options
+            >>> model_prophet = Model(container, forecaster="prophet")
+            >>> model_prophet.create_model(yearly_seasonality=True)
         """
         self.var_forecasting.create_logit_ratios_model(*args, **kwargs)
 
@@ -535,6 +590,7 @@ class Model(BaseModel, SIRDModelMixin):
             self.forecasting_interval,
             importation_rate=self.importation_rate,
             cohort=self.cohort,
+            waning_rate=self.waning_rate,
         )
 
     def forecast_logit_ratios(self, steps: Optional[int] = None, **kwargs) -> None:
@@ -654,6 +710,8 @@ class Model(BaseModel, SIRDModelMixin):
                 "has_vaccination": self.has_vaccination,
                 "mode": self.mode,
                 "cohort": self.cohort,
+                "coverage_based": self.coverage_based,
+                "waning_rate": self.waning_rate,
                 "importation_rate": self.importation_rate,
                 "forecaster": self.forecaster_name,  # Include backend in cache key
                 "forecaster_kwargs": self.forecaster_kwargs,  # Include config in cache key
@@ -854,11 +912,12 @@ class Model(BaseModel, SIRDModelMixin):
                 modified_series = original_series * multiplier
                 scenario_forecasting_box[rate][level] = modified_series
 
-        # Determine importation rate for this scenario
-        # Default to model's current rate, override if in modifiers
+        # Determine importation and waning rates for this scenario
+        # Default to model's current rates, override if in modifiers
         scenario_importation = parameter_modifiers.get(
             "importation_rate", self.importation_rate
         )
+        scenario_waning = parameter_modifiers.get("waning_rate", self.waning_rate)
 
         # Initialize a temporary simulation engine
         temp_simulation = EpidemicSimulation(
@@ -867,6 +926,7 @@ class Model(BaseModel, SIRDModelMixin):
             self.forecasting_interval,
             importation_rate=scenario_importation,
             cohort=self.cohort,
+            waning_rate=scenario_waning,
         )
 
         # Run simulation with the configured default n_jobs
@@ -1084,14 +1144,22 @@ class Model(BaseModel, SIRDModelMixin):
         """
         Visualize forecast results for a specific compartment.
 
+        Plots individual scenario trajectories, central tendency summaries
+        (mean, median, geometric mean, harmonic mean), and optional held-out
+        observations.
+
         Args:
-            compartment_code: Compartment to visualize (A, C, S, I, R, D)
-            testing_data: Optional test data for comparison
-            log_response: Whether to use logarithmic scale
+            compartment_code: Compartment to visualize (``"A"``, ``"C"``,
+                ``"S"``, ``"I"``, ``"I_active"``, ``"R"``, ``"D"``, or ``"V"``).
+            testing_data: Optional test data for comparison overlay.
+            log_response: Whether to use a logarithmic scale on the y-axis.
 
         Examples:
-            >>> # Visualize confirmed cases with test split overlay
-            >>> model.visualize_results("C", testing_data=testing_data, log_response=True)
+            >>> import matplotlib.pyplot as plt
+            >>> from dynasir import use_professional_style
+            >>> with use_professional_style():
+            ...     model.visualize_results("C", testing_data=testing_data, log_response=True)
+            ...     plt.tight_layout()
         """
         _visualize_results(
             results=self.results if self.results else self.simulation_engine.results,
@@ -1100,12 +1168,35 @@ class Model(BaseModel, SIRDModelMixin):
             log_response=log_response,
         )
 
+    def calculate_herd_immunity_gap(
+        self, herd_threshold: Optional[float] = None
+    ) -> pd.Series:
+        """Calculate the gap between target herd immunity and observed coverage."""
+        threshold = (
+            herd_threshold if herd_threshold is not None else self.herd_threshold
+        )
+        if threshold is None:
+            raise ValueError("herd_threshold must be set")
+        if threshold <= 0.0 or threshold > 1.0:
+            raise ValueError(f"herd_threshold must be in (0, 1], got {threshold!r}")
+        if "coverage_actual" in self.data.columns:
+            actual_coverage = self.data["coverage_actual"]
+        elif "V" in self.data.columns and "N" in self.data.columns:
+            actual_coverage = self.data["V"] / self.data["N"]
+        else:
+            raise ValueError(
+                "Vaccination coverage data ('coverage_actual' or 'V') is required"
+            )
+        return (float(threshold) - actual_coverage).rename("herd_immunity_gap")
+
     def evaluate_forecast(
         self,
         testing_data: pd.DataFrame,
         compartment_codes: Tuple[str, ...] = ("C", "D", "I"),
         save_evaluation: bool = False,
         filename: Optional[str] = None,
+        outbreak_threshold: Optional[float] = None,
+        outbreak_method: str = "mean",
     ) -> Dict[str, Any]:
         """
         Evaluate forecast performance against test data.
@@ -1115,13 +1206,18 @@ class Model(BaseModel, SIRDModelMixin):
             compartment_codes: Tuple of compartment codes to evaluate
             save_evaluation: Whether to save results to JSON file
             filename: Optional filename for saving (auto-generated if None)
+            outbreak_threshold: Optional threshold for outbreak-specific metrics
+            outbreak_method: Central tendency column for outbreak metrics
 
         Returns:
             Dictionary with evaluation metrics for each compartment and method
+            (``mae``, ``mse``, ``rmse``, ``mape``, and ``smape``). Lower values
+            indicate better accuracy; ``smape`` is bounded in ``[0, 200]``.
 
         Examples:
             >>> testing = container.data.loc[model.forecasting_interval]
             >>> eval_dict = model.evaluate_forecast(testing)
+            >>> print(eval_dict["C"]["median"]["mae"])
             >>> # Save results to JSON
             >>> model.evaluate_forecast(testing, save_evaluation=True, filename="evaluation_output")
         """
@@ -1131,4 +1227,296 @@ class Model(BaseModel, SIRDModelMixin):
             compartment_codes=compartment_codes,
             save_evaluation=save_evaluation,
             filename=filename,
+            outbreak_threshold=outbreak_threshold,
+            outbreak_method=outbreak_method,
         )
+
+    def monitor_outbreaks(
+        self,
+        threshold: Optional[float] = None,
+        compartment_code: str = "I",
+        method: str = "mean",
+        r0_threshold: float = 1.0,
+        r0_consecutive_periods: int = 3,
+        acceleration_threshold: Optional[float] = None,
+        include_historical: bool = False,
+    ) -> pd.DataFrame:
+        """Detect outbreak alerts across forecast (and optionally historical) series.
+
+        Stores the resulting alerts DataFrame in ``self.outbreak_alerts``.
+        """
+        active_results = self.results
+        if active_results is None and self.simulation_engine is not None:
+            active_results = self.simulation_engine.results
+
+        if active_results is None and not include_historical:
+            raise RuntimeError(
+                "Simulation results must be generated before monitoring forecast outbreaks."
+            )
+
+        fc_series: Optional[pd.Series] = None
+        fc_r0: Optional[pd.Series] = None
+        if active_results is not None:
+            if compartment_code not in active_results:
+                raise KeyError(f"Compartment '{compartment_code}' not found in results")
+            comp_df = active_results[compartment_code]
+            if method not in comp_df.columns:
+                raise KeyError(
+                    f"Method '{method}' not found in results[{compartment_code!r}]"
+                )
+            fc_series = comp_df[method]
+            if hasattr(self, "forecasting_box") and self.forecasting_box is not None:
+                fc_r0 = self.forecast_R0()["mean"]
+
+        if include_historical:
+            if compartment_code not in self.data.columns:
+                raise KeyError(
+                    f"Compartment '{compartment_code}' not found in historical data"
+                )
+            hist_series = self.data[compartment_code]
+            hist_end = hist_series.index[-1]
+            combined_series = (
+                pd.concat([hist_series, fc_series])
+                if fc_series is not None
+                else hist_series
+            )
+            hist_r0 = self.calculate_R0()
+            combined_r0 = pd.concat([hist_r0, fc_r0]) if fc_r0 is not None else hist_r0
+            alerts = detect_outbreaks(
+                combined_series,
+                threshold=threshold,
+                r0_threshold=r0_threshold,
+                r0_consecutive_periods=r0_consecutive_periods,
+                acceleration_threshold=acceleration_threshold,
+                r0_series=combined_r0,
+            )
+            if alerts.empty:
+                alerts["source"] = pd.Series(dtype=object)
+            else:
+                sources = []
+                for _, row in alerts.iterrows():
+                    if row["end_date"] <= hist_end:
+                        sources.append("historical")
+                    elif row["start_date"] > hist_end:
+                        sources.append("forecast")
+                    else:
+                        sources.append("mixed")
+                alerts["source"] = sources
+        else:
+            alerts = detect_outbreaks(
+                fc_series,
+                threshold=threshold,
+                r0_threshold=r0_threshold,
+                r0_consecutive_periods=r0_consecutive_periods,
+                acceleration_threshold=acceleration_threshold,
+                r0_series=fc_r0,
+            )
+
+        self.outbreak_alerts = alerts
+        return alerts
+
+    def visualize_outbreaks(
+        self,
+        compartment_code: str = "I",
+        alerts: Optional[pd.DataFrame] = None,
+        testing_data: Optional[pd.DataFrame] = None,
+        log_response: bool = False,
+        **kwargs,
+    ):
+        """Visualize forecast results with outbreak alerts highlighted."""
+        active_alerts = alerts if alerts is not None else self.outbreak_alerts
+        if active_alerts is None:
+            raise ValueError(
+                "No alerts provided and self.outbreak_alerts is None. "
+                "Call monitor_outbreaks() first or pass alerts explicitly."
+            )
+        active_results = self.results
+        if active_results is None and self.simulation_engine is not None:
+            active_results = self.simulation_engine.results
+        if active_results is None:
+            raise RuntimeError(
+                "Simulation results must be generated before visualizing outbreaks."
+            )
+        return _visualize_outbreaks(
+            results=active_results,
+            alerts=active_alerts,
+            compartment_code=compartment_code,
+            testing_data=testing_data,
+            log_response=log_response,
+            **kwargs,
+        )
+
+    def _sample_rate_paths(
+        self,
+        steps: int,
+        n_simulations: int,
+        rng: np.random.Generator,
+        alpha: float = 0.05,
+    ) -> Dict[str, np.ndarray]:
+        """Sample ``(n_simulations, steps)`` rate paths from the fitted forecaster."""
+        cols = list(self.active_logit_ratios)
+        n_cols = len(cols)
+        z = np.empty((n_simulations, steps, n_cols), dtype=float)
+        forecaster = self.var_forecasting.forecaster
+        fitted = self.var_forecasting.logit_ratios_model_fitted
+
+        if (
+            self.forecaster_name == "var"
+            and getattr(forecaster, "_free_idx", None) is not None
+        ):
+            free_idx = np.asarray(forecaster._free_idx, dtype=int)
+            const_vals = np.asarray(forecaster._constant_values, dtype=float)
+            for idx in range(n_cols):
+                z[:, :, idx] = const_vals[idx]
+
+            n_free = len(free_idx)
+            if n_free >= 2 and fitted is not None and hasattr(fitted, "sigma_u"):
+                p = int(getattr(fitted, "k_ar", 0))
+                factor = covariance_factor(np.asarray(fitted.sigma_u, dtype=float))
+                innov = rng.standard_normal((n_simulations, steps, n_free)) @ factor.T
+                if getattr(fitted, "trend", "c") == "c" and hasattr(
+                    fitted, "coefs_exog"
+                ):
+                    intercept = np.asarray(fitted.coefs_exog, dtype=float)[:, 0]
+                elif hasattr(fitted, "intercept") and fitted.intercept is not None:
+                    intercept = np.asarray(fitted.intercept, dtype=float)
+                else:
+                    intercept = np.zeros(n_free, dtype=float)
+
+                if p == 0:
+                    y_paths = intercept[None, None, :] + innov
+                else:
+                    coefs = np.asarray(fitted.coefs, dtype=float)
+                    hist_end = np.asarray(fitted.endog[-p:], dtype=float)
+                    hist = np.broadcast_to(
+                        hist_end[None, :, :], (n_simulations, p, n_free)
+                    ).copy()
+                    y_paths = np.empty((n_simulations, steps, n_free), dtype=float)
+                    for h in range(steps):
+                        mean_h = np.broadcast_to(
+                            intercept[None, :], (n_simulations, n_free)
+                        ).copy()
+                        for lag_i in range(1, p + 1):
+                            mean_h = mean_h + hist[:, -lag_i, :] @ coefs[lag_i - 1].T
+                        y_new = mean_h + innov[:, h, :]
+                        y_paths[:, h, :] = y_new
+                        if p > 1:
+                            hist[:, :-1, :] = hist[:, 1:, :]
+                        hist[:, -1, :] = y_new
+                z[:, :, free_idx] = y_paths
+            elif n_free == 1 and fitted is not None and hasattr(fitted, "results"):
+                ar_res = fitted.results
+                resid = np.asarray(getattr(ar_res, "resid", []), dtype=float)
+                resid_sd = float(np.std(resid, ddof=1)) if len(resid) > 1 else 0.0
+                col_i = int(free_idx[0])
+                col_name = cols[col_i]
+                fc_df = self.forecasting_box[col_name]
+                point = fc_df["point"].to_numpy(dtype=float)
+                lower = fc_df["lower"].to_numpy(dtype=float)
+                upper = fc_df["upper"].to_numpy(dtype=float)
+                z_crit = float(norm.ppf(1.0 - alpha / 2.0))
+                sd_arr = (
+                    np.maximum((upper - lower) / (2.0 * z_crit), resid_sd)
+                    if z_crit > 0
+                    else np.full(steps, resid_sd)
+                )
+                z[:, :, col_i] = point[None, :] + rng.normal(
+                    0.0, sd_arr[None, :], size=(n_simulations, steps)
+                )
+        else:
+            z_crit = float(norm.ppf(1.0 - alpha / 2.0))
+            for col_i, col_name in enumerate(cols):
+                fc_df = self.forecasting_box[col_name]
+                point = fc_df["point"].to_numpy(dtype=float)
+                lower = fc_df["lower"].to_numpy(dtype=float)
+                upper = fc_df["upper"].to_numpy(dtype=float)
+                sd_arr = np.maximum((upper - lower) / (2.0 * z_crit), 0.0)
+                z[:, :, col_i] = point[None, :] + rng.normal(
+                    0.0, sd_arr[None, :], size=(n_simulations, steps)
+                )
+
+        rates: Dict[str, np.ndarray] = {}
+        for col_i, col_name in enumerate(cols):
+            vals = z[:, :, col_i]
+            if col_name.startswith("log_"):
+                rate_name = col_name[len("log_") :]
+                rates[rate_name] = np.exp(np.clip(vals, -30.0, 20.0))
+            else:
+                rate_name = col_name.replace("logit_", "")
+                rates[rate_name] = logistic_function(np.clip(vals, -30.0, 30.0))
+
+        if "beta" not in rates and "gamma" in rates:
+            rates["beta"] = 1.0 - rates["gamma"]
+        return rates
+
+    def forecast_probabilistic(
+        self,
+        periods: Optional[int] = None,
+        n_simulations: int = 1000,
+        output_metrics: Optional[Sequence[str]] = None,
+        outbreak_threshold: float = 200.0,
+        compartment_code: Optional[str] = None,
+        seed: Optional[int] = None,
+        n_jobs: int = 1,
+        r0_threshold: float = 1.0,
+        sustained_periods: int = 1,
+        return_paths: bool = False,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Generate probabilistic forecasts via Monte Carlo rate-path simulations."""
+        if n_simulations < 1:
+            raise ValueError("n_simulations must be >= 1")
+        if n_jobs < 1:
+            raise ValueError("n_jobs must be >= 1")
+
+        if getattr(self, "forecasting_box", None) is None or (
+            periods is not None and periods != self.steps_to_forecast
+        ):
+            self.forecast(steps=periods, **kwargs)
+
+        steps = int(self.steps_to_forecast)
+        target_comp = (
+            compartment_code
+            if compartment_code is not None
+            else ("I" if self.mode == "incidence" else "C")
+        )
+        rng = np.random.default_rng(seed)
+        alpha_ci = float(kwargs.get("alpha", get_settings().FORECASTER_ALPHA))
+        sampled_rates = self._sample_rate_paths(
+            steps=steps, n_simulations=n_simulations, rng=rng, alpha=alpha_ci
+        )
+        sim_paths = self.simulation_engine.simulate_monte_carlo(
+            alpha_paths=sampled_rates["alpha"],
+            beta_paths=sampled_rates["beta"],
+            gamma_paths=sampled_rates["gamma"],
+            delta_paths=sampled_rates.get("delta"),
+            n_jobs=n_jobs,
+        )
+        if target_comp not in sim_paths:
+            raise KeyError(f"Compartment '{target_comp}' not found in simulated paths")
+
+        target_paths = sim_paths[target_comp]
+        r0_paths = sampled_rates["alpha"] / np.maximum(
+            sampled_rates["beta"] + sampled_rates["gamma"], 1e-12
+        )
+        results = summarize_probabilistic_paths(
+            paths=target_paths,
+            index=self.forecasting_interval,
+            r0_paths=r0_paths,
+            output_metrics=output_metrics,
+            outbreak_threshold=outbreak_threshold,
+            r0_threshold=r0_threshold,
+            sustained_periods=sustained_periods,
+        )
+
+        q_vals = np.quantile(target_paths, DEFAULT_PROBABILISTIC_QUANTILES, axis=0)
+        results["compartment_quantiles"] = pd.DataFrame(
+            {
+                f"q{int(round(q * 100)):02d}": row
+                for q, row in zip(DEFAULT_PROBABILISTIC_QUANTILES, q_vals)
+            },
+            index=self.forecasting_interval,
+        )
+        if return_paths:
+            results["paths"] = sim_paths
+        return results

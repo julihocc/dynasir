@@ -5,11 +5,19 @@ This script demonstrates how to use the new reporting tools to generate
 comprehensive analysis reports suitable for academic publications.
 """
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import numpy as np
 from pathlib import Path
 
-from dynasir import DataContainer, Model
+from dynasir import (
+    DataContainer,
+    Model,
+    add_forecast_highlight,
+    format_count_axis,
+    format_time_axis,
+    use_professional_style,
+)
 from dynasir.analysis import ModelReport, create_comparison_report
 
 
@@ -106,6 +114,35 @@ def main():
         figsize=(12, 6), save_path=output_dir / "measles_forecast_panel.png"
     )
     print(f"   ✅ Saved to {output_dir / 'measles_forecast_panel.png'}")
+
+    # Create styled single-compartment forecast with highlight and count formatting
+    with use_professional_style(figure_size=(10, 5)):
+        fig_styled, ax_styled = plt.subplots()
+        ax_styled.plot(
+            train_data.index, train_data["I"], label="Historical", color="black"
+        )
+        ax_styled.plot(
+            model.results["I"].index,
+            model.results["I"]["median"],
+            label="Median Forecast",
+            color="tab:blue",
+        )
+        add_forecast_highlight(
+            ax_styled,
+            forecast_start=model.results["I"].index[0],
+            forecast_end=model.results["I"].index[-1],
+        )
+        format_time_axis(
+            ax_styled,
+            train_data.index.append(model.results["I"].index),
+            time_range="long",
+        )
+        format_count_axis(ax_styled, axis="y")
+        ax_styled.set_title("Mexico Measles Incident Cases (Styled)")
+        ax_styled.legend()
+        fig_styled.tight_layout()
+        fig_styled.savefig(output_dir / "measles_styled_highlight.png", dpi=150)
+        plt.close(fig_styled)
 
     # Export Markdown report
     print("\n5. Exporting Markdown report...")

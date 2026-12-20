@@ -5,11 +5,15 @@ This module provides helper functions for creating publication-quality plots
 with consistent styling, particularly for time series data visualization.
 """
 
+from __future__ import annotations
+
+from contextlib import contextmanager
 from datetime import timedelta
-from typing import Literal
+from typing import Iterator, Literal, Optional
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
 import pandas as pd
 
 TimeRange = Literal["auto", "short", "medium", "long"]
@@ -17,7 +21,7 @@ TimeRange = Literal["auto", "short", "medium", "long"]
 
 def format_time_axis(
     ax: plt.Axes,
-    data_index: pd.DatetimeIndex,
+    data_index: Optional[pd.DatetimeIndex],
     time_range: TimeRange = "auto",
     rotation: int = 45,
     labelsize: int = 10,
@@ -71,31 +75,32 @@ def format_time_axis(
     See Also:
         format_subplot_grid: For formatting multiple subplots consistently
     """
-    # Calculate time span
-    time_span = data_index.max() - data_index.min()
+    if data_index is not None and len(data_index) > 0:
+        # Calculate time span
+        time_span = data_index.max() - data_index.min()
 
-    # Auto-detect time range if requested
-    if time_range == "auto":
-        if time_span <= timedelta(days=60):
-            time_range = "short"
-        elif time_span <= timedelta(days=365):
-            time_range = "medium"
-        else:
-            time_range = "long"
+        # Auto-detect time range if requested
+        if time_range == "auto":
+            if time_span <= timedelta(days=60):
+                time_range = "short"
+            elif time_span <= timedelta(days=365):
+                time_range = "medium"
+            else:
+                time_range = "long"
 
-    # Apply formatting based on time range
-    if time_range == "short":  # Less than 2 months
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
-        ax.xaxis.set_major_locator(mdates.DayLocator(interval=5))
-        ax.xaxis.set_minor_locator(mdates.DayLocator(interval=1))
-    elif time_range == "medium":  # 2 months to 1 year
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
-        ax.xaxis.set_minor_locator(mdates.MonthLocator(interval=1))
-    else:  # More than 1 year
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=6))
-        ax.xaxis.set_minor_locator(mdates.MonthLocator(interval=3))
+        # Apply formatting based on time range
+        if time_range == "short":  # Less than 2 months
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+            ax.xaxis.set_major_locator(mdates.DayLocator(interval=5))
+            ax.xaxis.set_minor_locator(mdates.DayLocator(interval=1))
+        elif time_range == "medium":  # 2 months to 1 year
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=2))
+            ax.xaxis.set_minor_locator(mdates.MonthLocator(interval=1))
+        else:  # More than 1 year
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+            ax.xaxis.set_major_locator(mdates.MonthLocator(interval=6))
+            ax.xaxis.set_minor_locator(mdates.MonthLocator(interval=3))
 
     # Apply common formatting
     ax.tick_params(axis="x", rotation=rotation, labelsize=labelsize)
@@ -241,6 +246,84 @@ def add_forecast_highlight(
     return ax
 
 
+def format_count_axis(
+    ax: plt.Axes,
+    axis: Literal["y", "x"] = "y",
+    decimals: int = 1,
+) -> plt.Axes:
+    """Format large count ticks with human-readable K, M, and B suffixes.
+
+    Args:
+        ax: Matplotlib axes object to format.
+        axis: Which axis to format (``"y"`` or ``"x"``).
+        decimals: Number of decimal places for scaled values.
+
+    Returns:
+        plt.Axes: The modified axes object.
+    """
+    if axis not in ("x", "y"):
+        raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
+    if decimals < 0:
+        raise ValueError(f"decimals must be >= 0, got {decimals}")
+
+    def _format_value(value: float, _pos: int) -> str:
+        abs_val = abs(value)
+        for threshold, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+            if abs_val >= threshold:
+                scaled = value / threshold
+                if float(scaled).is_integer():
+                    return f"{int(scaled)}{suffix}"
+                return f"{scaled:.{decimals}f}{suffix}"
+        if float(value).is_integer():
+            return f"{int(value)}"
+        return f"{value:.{decimals}f}"
+
+    target_axis = ax.yaxis if axis == "y" else ax.xaxis
+    target_axis.set_major_formatter(FuncFormatter(_format_value))
+    return ax
+
+
+def _professional_style_params(
+    figure_size: tuple = (12, 8),
+    dpi: int = 100,
+    font_size: int = 11,
+) -> dict:
+    return {
+        "figure.figsize": figure_size,
+        "figure.dpi": dpi,
+        "font.size": font_size,
+        "font.family": "sans-serif",
+        "axes.titlesize": font_size + 3,
+        "axes.labelsize": font_size + 1,
+        "axes.linewidth": 1.2,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.grid": True,
+        "grid.linewidth": 0.8,
+        "grid.alpha": 0.3,
+        "lines.linewidth": 2.5,
+        "lines.markersize": 6,
+        "xtick.labelsize": font_size - 1,
+        "ytick.labelsize": font_size - 1,
+        "legend.fontsize": font_size - 1,
+        "legend.frameon": True,
+        "legend.fancybox": True,
+        "legend.shadow": True,
+        "legend.framealpha": 0.9,
+    }
+
+
+@contextmanager
+def use_professional_style(
+    figure_size: tuple = (12, 8),
+    dpi: int = 100,
+    font_size: int = 11,
+) -> Iterator[None]:
+    """Context manager applying professional matplotlib style temporarily."""
+    with plt.rc_context(_professional_style_params(figure_size, dpi, font_size)):
+        yield
+
+
 def set_professional_style(
     figure_size: tuple = (12, 8),
     dpi: int = 100,
@@ -264,35 +347,9 @@ def set_professional_style(
 
     Notes:
         - Call once at the beginning of your script/notebook
-        - Settings persist for the entire session
-        - Can be overridden for individual plots
+        - Settings persist for the entire session; use ``use_professional_style``
+          for scoped styling
         - Removes top and right spines for cleaner look
         - Enables grid by default
     """
-    import matplotlib.pyplot as plt
-
-    plt.rcParams.update(
-        {
-            "figure.figsize": figure_size,
-            "figure.dpi": dpi,
-            "font.size": font_size,
-            "font.family": "sans-serif",
-            "axes.titlesize": font_size + 3,
-            "axes.labelsize": font_size + 1,
-            "axes.linewidth": 1.2,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.grid": True,
-            "grid.linewidth": 0.8,
-            "grid.alpha": 0.3,
-            "lines.linewidth": 2.5,
-            "lines.markersize": 6,
-            "xtick.labelsize": font_size - 1,
-            "ytick.labelsize": font_size - 1,
-            "legend.fontsize": font_size - 1,
-            "legend.frameon": True,
-            "legend.fancybox": True,
-            "legend.shadow": True,
-            "legend.framealpha": 0.9,
-        }
-    )
+    plt.rcParams.update(_professional_style_params(figure_size, dpi, font_size))

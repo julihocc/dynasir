@@ -25,14 +25,30 @@ Version: 1.1.0
 import logging
 
 # Import main functionality from modular structure
-from .analysis.evaluation import evaluate_forecast, evaluate_model
+from .analysis.detection import ALERT_COLUMNS, detect_outbreaks
+from .analysis.evaluation import (
+    calculate_outbreak_metrics,
+    evaluate_forecast,
+    evaluate_model,
+)
+from .analysis.probabilistic import (
+    compute_outbreak_probability,
+    compute_outbreak_size_quantiles,
+    compute_time_to_elimination,
+)
 from .analysis.formatting import (
     add_forecast_highlight,
+    format_count_axis,
     format_subplot_grid,
     format_time_axis,
     set_professional_style,
+    use_professional_style,
 )
-from .analysis.visualization import visualize_results
+from .analysis.visualization import (
+    compare_scenarios,
+    visualize_outbreaks,
+    visualize_results,
+)
 from .core.config import get_settings
 
 # Import specific constants and exceptions to avoid star imports
@@ -45,6 +61,7 @@ from .core.constants import (
     LOGIT_RATIOS,
     METHOD_COLORS,
     METHOD_NAMES,
+    OUTBREAK_METRICS,
     RATIOS,
     RESULT_COMPARTMENTS,
 )
@@ -85,20 +102,31 @@ __all__ = [
     "CENTRAL_TENDENCY_METHODS",
     "METHOD_NAMES",
     "METHOD_COLORS",
+    "OUTBREAK_METRICS",
+    "ALERT_COLUMNS",
     # Exceptions
     "DynaSIRError",
     "NotDataFrameError",
     "DataValidationError",
     "DateRangeError",
     # Analysis functions
+    "detect_outbreaks",
+    "calculate_outbreak_metrics",
     "evaluate_forecast",
     "evaluate_model",
+    "compare_scenarios",
+    "visualize_outbreaks",
     "visualize_results",
+    "compute_outbreak_probability",
+    "compute_outbreak_size_quantiles",
+    "compute_time_to_elimination",
     # Formatting utilities
     "format_time_axis",
+    "format_count_axis",
     "format_subplot_grid",
     "add_forecast_highlight",
     "set_professional_style",
+    "use_professional_style",
     # Main classes and functions
     "DataContainer",
     "Model",

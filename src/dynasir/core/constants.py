@@ -73,3 +73,10 @@ RECOVERY_LAG_BY_FREQUENCY = {
     "Y": 0.038,  # 14/365 years
     "A": 0.038,  # Same as 'Y'
 }
+
+OUTBREAK_METRICS = [
+    "outbreak_detection_rate",
+    "false_alarm_rate",
+    "outbreak_timing_error",
+    "outbreak_size_error",
+]

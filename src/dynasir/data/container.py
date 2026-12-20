@@ -63,6 +63,8 @@ class DataContainer:
         mode: str = "cumulative",
         frequency: str = None,
         incidence_offset: float = 0.0,
+        coverage_based: bool = False,
+        waning_rate: float = 0.0,
     ) -> None:
         """
         Initialize DataContainer with raw epidemiological data.
@@ -136,14 +138,19 @@ class DataContainer:
         if incidence_offset < 0:
             raise ValueError("incidence_offset must be >= 0")
 
+        if waning_rate < 0.0 or waning_rate >= 1.0:
+            raise ValueError(f"waning_rate must be in [0, 1), got {waning_rate!r}")
+
         self.raw_data = raw_data
         self._requested_window = window
         self.window = window if window is not None else settings.WINDOW_SIZE
         self.mode = mode
         self.incidence_offset = float(incidence_offset)
+        self.coverage_based = bool(coverage_based)
+        self.waning_rate = float(waning_rate)
 
         # Validate input data early (mode-specific)
-        validate_data(self.raw_data, mode=self.mode)
+        validate_data(self.raw_data, mode=self.mode, coverage_based=self.coverage_based)
 
         # Detect or validate frequency
         if frequency is None:
@@ -272,6 +279,8 @@ class DataContainer:
                 mode=self.mode,
                 frequency=self.frequency,
                 incidence_offset=self.incidence_offset,
+                coverage_based=self.coverage_based,
+                waning_rate=self.waning_rate,
             )
 
     def process(self) -> None:
@@ -306,6 +315,8 @@ class DataContainer:
             mode=self.mode,
             handler=self.handler,
             incidence_offset=self.incidence_offset,
+            coverage_based=self.coverage_based,
+            waning_rate=self.waning_rate,
         )
 
         logging.debug(f"Feature engineered data columns: {self.data.columns}")

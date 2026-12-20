@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Visualization Utilities (`#66`):** Added `format_count_axis`, `use_professional_style` context manager, `format_time_axis` empty/single-date guards, `compare_scenarios` axes/non-blocking support, enriched `Model` docstrings, and `tests/unit/analysis/test_formatting.py`.
+- **Outbreak-Specific Evaluation Metrics (`#109`):** Added `OUTBREAK_METRICS`, `calculate_outbreak_metrics`, and optional `outbreak_threshold` / `outbreak_method` support in `evaluate_forecast` and `Model.evaluate_forecast`.
+- **Outbreak Detection, Monitoring, and Alert Visualization (`#124`, `#125`, `#126`):** Added `dynasir.analysis.detection` (`detect_outbreaks`, `ALERT_COLUMNS`), `Model.monitor_outbreaks`, `Model.visualize_outbreaks`, and `visualize_outbreaks` / `alerts` overlay in `visualize_results`.
+- **Probabilistic Forecasting (`#110`):** Added `dynasir.analysis.probabilistic` (`compute_outbreak_probability`, `compute_outbreak_size_quantiles`, `compute_time_to_elimination`), `PredictivePaths.outbreak_summary`, vectorized `EpidemicSimulation.simulate_monte_carlo` with multiprocessing support, and `Model.forecast_probabilistic`.
+- **Coverage-Based SIRDV with Waning Immunity (`#112`):** Added `coverage_based` (`[0, 1]` and `[0, 100]` normalization, `coverage_target`), `waning_rate` ($V \to S$ immunity loss), and `Model.calculate_herd_immunity_gap` across `DataContainer`, `feature_engineering`, `EpidemicSimulation`, and `Model`.
+- **Real-World Measles Validation (`#142`):** Updated `examples/validation_usa_measles_real_data.py`, added `examples/notebooks/measles_usa_case_study.ipynb`, `examples/notebooks/measles_mexico_case_study.ipynb`, `examples/VALIDATION_RESULTS_MEASLES.md`, and `tests/integration/test_real_world_measles_validation.py`.
+
 ## [1.1.0] - 2026-12-13
 
 ### Summary
