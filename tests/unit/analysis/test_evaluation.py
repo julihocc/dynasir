@@ -437,3 +437,37 @@ def test_evaluate_model_v_compartment(sample_sirdv_results, sample_sirdv_testing
 
     assert "V" in evaluation
     assert "C" in evaluation
+
+
+def test_calculate_outbreak_metrics_unit():
+    """Test calculate_outbreak_metrics on exact confusion matrix and timing."""
+    from dynasir.analysis.evaluation import calculate_outbreak_metrics
+
+    dates = pd.date_range("2020-01-01", periods=6, freq="D")
+    forecast = pd.DataFrame(
+        {"mean": [50, 120, 260, 240, 80, 300]},
+        index=dates,
+    )
+    actual = pd.Series([40, 60, 250, 280, 90, 70], index=dates)
+
+    metrics = calculate_outbreak_metrics(forecast, actual, threshold=200.0)
+    assert metrics["outbreak_detection_rate"] == pytest.approx(1.0)
+    assert metrics["false_alarm_rate"] == pytest.approx(0.25)
+    assert metrics["outbreak_timing_error"] == pytest.approx(0.0)
+    assert metrics["outbreak_size_error"] == pytest.approx((10.0 + 40.0) / 2.0)
+
+
+def test_calculate_outbreak_metrics_validation_and_empty():
+    """Test validation and empty/no-outbreak edge cases."""
+    from dynasir.analysis.evaluation import calculate_outbreak_metrics
+
+    with pytest.raises(ValueError, match="threshold"):
+        calculate_outbreak_metrics(np.array([1.0]), np.array([1.0]), threshold=-1.0)
+
+    metrics = calculate_outbreak_metrics(
+        np.array([10.0, 20.0]), np.array([15.0, 25.0]), threshold=100.0
+    )
+    assert metrics["outbreak_detection_rate"] == 0.0
+    assert metrics["false_alarm_rate"] == 0.0
+    assert metrics["outbreak_timing_error"] is None
+    assert metrics["outbreak_size_error"] is None

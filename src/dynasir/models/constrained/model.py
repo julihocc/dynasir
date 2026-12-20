@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from ...analysis.probabilistic import summarize_probabilistic_paths
 from ...data.frequency_handlers import base_frequency_code, make_forecast_index
 from .dynamics import backward_increments, simulate_sird_guarded
 from .latent import (
@@ -182,6 +183,30 @@ class PredictivePaths:
         values = np.quantile(getattr(self, outcome), level_list, axis=0)
         return pd.DataFrame(
             {lv: row for lv, row in zip(level_list, values)}, index=self.index
+        )
+
+    def outbreak_summary(
+        self,
+        threshold: float = 200.0,
+        outcome: str = "new_cases",
+        r0_threshold: float = 1.0,
+        sustained_periods: int = 1,
+        output_metrics: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Summarize outbreak probability, size quantiles, and elimination timing."""
+        if outcome not in ("new_cases", "new_deaths", "active"):
+            raise ValueError(
+                f"outcome must be 'new_cases', 'new_deaths', or 'active', got {outcome!r}"
+            )
+        r0_paths = self.alpha / np.maximum(self.beta + self.gamma, 1e-12)
+        return summarize_probabilistic_paths(
+            paths=getattr(self, outcome),
+            index=self.index,
+            r0_paths=r0_paths,
+            output_metrics=output_metrics,
+            outbreak_threshold=threshold,
+            r0_threshold=r0_threshold,
+            sustained_periods=sustained_periods,
         )
 
 

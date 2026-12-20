@@ -42,6 +42,125 @@ def _warn_if_flat_median_incidence_forecast(
         )
 
 
+def _run_monte_carlo_chunk(
+    s0: float,
+    i0: float,
+    r0: float,
+    d0: float,
+    a0: float,
+    c0: float,
+    i_stock0: float,
+    v0: float,
+    alpha_chunk: np.ndarray,
+    beta_chunk: np.ndarray,
+    gamma_chunk: np.ndarray,
+    delta_chunk: Optional[np.ndarray],
+    importation_rate: float,
+    cohort: bool,
+    incidence_stock: bool,
+    has_vaccination: bool,
+    waning_rate: float,
+) -> Dict[str, np.ndarray]:
+    """Vectorized forward SIRD/SIRDV integration for a chunk of (M, H) rate paths."""
+    m_paths, n_steps = alpha_chunk.shape
+    comp_names = ["A", "C", "S", "I"]
+    if cohort or incidence_stock:
+        comp_names.append(ACTIVE_INFECTIONS)
+    comp_names += ["R", "D"]
+    if has_vaccination:
+        comp_names.append("V")
+
+    out = {name: np.empty((m_paths, n_steps), dtype=float) for name in comp_names}
+
+    S = np.full(m_paths, float(s0), dtype=float)
+    I = np.full(m_paths, float(i0), dtype=float)
+    R = np.full(m_paths, float(r0), dtype=float)
+    D = np.full(m_paths, float(d0), dtype=float)
+    A = np.full(m_paths, float(a0), dtype=float)
+    C = np.full(m_paths, float(c0), dtype=float)
+    I_stock = np.full(m_paths, float(i_stock0), dtype=float)
+    V = np.full(m_paths, float(v0), dtype=float)
+
+    for h in range(n_steps):
+        alpha = alpha_chunk[:, h]
+        beta = beta_chunk[:, h]
+        gamma = gamma_chunk[:, h]
+        delta = (
+            delta_chunk[:, h]
+            if (has_vaccination and delta_chunk is not None)
+            else np.zeros(m_paths, dtype=float)
+        )
+
+        safe_A = np.where(A > 0.0, A, 1.0)
+        foI = np.where(A > 0.0, (alpha * I_stock / safe_A), 0.0) + importation_rate
+        infection = np.maximum(foI * S, 0.0)
+        vaccination = (
+            np.maximum(delta * S, 0.0) if has_vaccination else np.zeros(m_paths)
+        )
+        waning = (
+            np.maximum(waning_rate * V, 0.0)
+            if (has_vaccination and waning_rate > 0.0)
+            else np.zeros(m_paths)
+        )
+
+        if cohort:
+            infection = np.minimum(infection, np.maximum(S - vaccination, 0.0))
+            death = gamma * infection
+            new_I = infection
+            new_stock = infection
+            new_R = R + I - death
+            new_C = None
+        elif incidence_stock:
+            recovery = beta * I_stock
+            death = gamma * I_stock
+            new_stock = np.maximum(I_stock + infection - recovery - death, 0.0)
+            new_I = infection
+            new_R = R + recovery
+            new_C = C + infection
+        else:
+            recovery = beta * I
+            death = gamma * I
+            new_I = np.maximum(I + infection - recovery - death, 0.0)
+            new_stock = new_I
+            new_R = R + recovery
+            new_C = None
+
+        new_S = np.maximum(S - infection - vaccination + waning, 0.0)
+        new_V = (
+            np.maximum(V + vaccination - waning, 0.0)
+            if has_vaccination
+            else np.zeros(m_paths)
+        )
+        new_D = D + death
+        if new_C is None:
+            new_C = new_I + new_R + new_D
+        new_A = new_S + new_stock
+
+        out["A"][:, h] = new_A
+        out["C"][:, h] = new_C
+        out["S"][:, h] = new_S
+        out["I"][:, h] = new_I
+        if ACTIVE_INFECTIONS in out:
+            out[ACTIVE_INFECTIONS][:, h] = new_stock
+        out["R"][:, h] = new_R
+        out["D"][:, h] = new_D
+        if has_vaccination:
+            out["V"][:, h] = new_V
+
+        S, I, R, D, A, C, I_stock, V = (
+            new_S,
+            new_I,
+            new_R,
+            new_D,
+            new_A,
+            new_C,
+            new_stock,
+            new_V,
+        )
+
+    return out
+
+
 def _run_single_simulation(
     data: pd.DataFrame,
     forecasting_box: Dict[str, pd.DataFrame],
@@ -49,6 +168,7 @@ def _run_single_simulation(
     simulation_levels: Tuple[str, ...],
     importation_rate: float = 0.0,
     cohort: Optional[bool] = None,
+    waning_rate: float = 0.0,
 ) -> Tuple[Tuple[str, ...], pd.DataFrame]:
     """
     Helper function to run a single simulation scenario.
@@ -74,6 +194,7 @@ def _run_single_simulation(
         forecasting_interval,
         importation_rate=importation_rate,
         cohort=cohort,
+        waning_rate=waning_rate,
     )
     result = temp_sim.simulate_for_given_levels(simulation_levels)
     return (simulation_levels, result)
@@ -91,11 +212,15 @@ class EpidemicSimulation:
         forecasting_interval: pd.DatetimeIndex,
         importation_rate: float = 0.0,
         cohort: Optional[bool] = None,
+        waning_rate: float = 0.0,
     ):
+        if waning_rate < 0.0 or waning_rate >= 1.0:
+            raise ValueError(f"waning_rate must be in [0, 1), got {waning_rate!r}")
         self.data = data
         self.forecasting_box = forecasting_box
         self.forecasting_interval = forecasting_interval
         self.importation_rate = importation_rate
+        self.waning_rate = float(waning_rate)
         # log_alpha only means alpha is unbounded. Cohort semantics are the
         # case where beta is not forecast on its own (beta = 1 - gamma).
         if cohort is None:
@@ -209,6 +334,11 @@ class EpidemicSimulation:
             force_of_infection = (alpha * I_stock / A) + self.importation_rate
             infection = force_of_infection * S
             vaccination = delta * S if self.has_vaccination else 0.0
+            waning = (
+                self.waning_rate * V
+                if (self.has_vaccination and self.waning_rate > 0.0)
+                else 0.0
+            )
 
             if self.cohort:
                 # I is the cases of the period: the whole current cohort leaves
@@ -237,8 +367,12 @@ class EpidemicSimulation:
                 new_R = R + recovery
                 new_C = None  # set below from the compartments
 
-            new_S = S - infection - vaccination
-            new_V = V + vaccination if self.has_vaccination else 0
+            new_S = (
+                max(S - infection - vaccination + waning, 0.0)
+                if (self.has_vaccination and self.waning_rate > 0.0)
+                else S - infection - vaccination
+            )
+            new_V = max(V + vaccination - waning, 0.0) if self.has_vaccination else 0
             new_D = D + death
 
             if new_C is None:
@@ -382,6 +516,7 @@ class EpidemicSimulation:
                     scenario,
                     self.importation_rate,
                     self.cohort,
+                    self.waning_rate,
                 )
                 for scenario in scenarios
             ]
@@ -479,3 +614,86 @@ class EpidemicSimulation:
 
         if self.results is not None:
             _warn_if_flat_median_incidence_forecast(self.data, self.results)
+
+    def simulate_monte_carlo(
+        self,
+        alpha_paths: np.ndarray,
+        beta_paths: np.ndarray,
+        gamma_paths: np.ndarray,
+        delta_paths: Optional[np.ndarray] = None,
+        n_jobs: int = 1,
+    ) -> Dict[str, np.ndarray]:
+        """Integrate ``(M, H)`` Monte Carlo rate paths across compartments."""
+        if n_jobs < 1:
+            raise ValueError("n_jobs must be >= 1")
+        a_arr = np.asarray(alpha_paths, dtype=float)
+        b_arr = np.asarray(beta_paths, dtype=float)
+        g_arr = np.asarray(gamma_paths, dtype=float)
+        d_arr = (
+            np.asarray(delta_paths, dtype=float) if delta_paths is not None else None
+        )
+        m_paths, _ = a_arr.shape
+        last_hist = self.data.iloc[-1]
+        i_stock0 = (
+            float(last_hist[ACTIVE_INFECTIONS])
+            if self.incidence_stock
+            else float(last_hist.I)
+        )
+        v0 = (
+            float(last_hist.V)
+            if (self.has_vaccination and "V" in last_hist.index)
+            else 0.0
+        )
+
+        common_args = (
+            float(last_hist.S),
+            float(last_hist.I),
+            float(last_hist.R),
+            float(last_hist.D),
+            float(last_hist.A),
+            float(last_hist.C),
+            i_stock0,
+            v0,
+        )
+        tail_args = (
+            float(self.importation_rate),
+            bool(self.cohort),
+            bool(self.incidence_stock),
+            bool(self.has_vaccination),
+            float(self.waning_rate),
+        )
+
+        if n_jobs == 1 or m_paths < 2 * n_jobs:
+            return _run_monte_carlo_chunk(
+                *common_args, a_arr, b_arr, g_arr, d_arr, *tail_args
+            )
+
+        splits = np.array_split(np.arange(m_paths), n_jobs)
+        splits = [s for s in splits if len(s) > 0]
+        try:
+            chunk_results: Dict[int, Dict[str, np.ndarray]] = {}
+            with ProcessPoolExecutor(max_workers=len(splits)) as executor:
+                future_to_idx = {
+                    executor.submit(
+                        _run_monte_carlo_chunk,
+                        *common_args,
+                        a_arr[idx],
+                        b_arr[idx],
+                        g_arr[idx],
+                        d_arr[idx] if d_arr is not None else None,
+                        *tail_args,
+                    ): pos
+                    for pos, idx in enumerate(splits)
+                }
+                for fut in as_completed(future_to_idx):
+                    chunk_results[future_to_idx[fut]] = fut.result()
+            ordered = [chunk_results[pos] for pos in range(len(splits))]
+            return {
+                key: np.concatenate([chunk[key] for chunk in ordered], axis=0)
+                for key in ordered[0]
+            }
+        except BrokenProcessPool:
+            logging.warning("Monte Carlo process pool broke; rerunning sequentially.")
+            return _run_monte_carlo_chunk(
+                *common_args, a_arr, b_arr, g_arr, d_arr, *tail_args
+            )

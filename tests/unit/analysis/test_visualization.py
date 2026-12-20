@@ -376,3 +376,51 @@ def test_sirdv_backward_compatibility_with_sird(sample_results, sample_sirdv_res
     with patch("matplotlib.pyplot.show"), patch("matplotlib.pyplot.plot") as mock_plot:
         visualize_results(sample_sirdv_results, "C")
         assert mock_plot.call_count >= 4
+
+
+def test_visualize_outbreaks_and_alerts_overlay(sample_results):
+    """Test visualize_outbreaks and visualize_results(..., alerts=...) overlay."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from dynasir.analysis.visualization import visualize_outbreaks
+
+    dates = sample_results["I"].index
+    alerts = pd.DataFrame(
+        [
+            {
+                "start_date": dates[2],
+                "end_date": dates[5],
+                "duration": 4,
+                "peak_date": dates[5],
+                "peak_value": 100.0,
+                "trigger": "threshold",
+                "severity": "moderate",
+            },
+            {
+                "start_date": dates[8],
+                "end_date": dates[8],
+                "duration": 1,
+                "peak_date": dates[8],
+                "peak_value": 120.0,
+                "trigger": "threshold",
+                "severity": "high",
+            },
+        ]
+    )
+    fig, ax = plt.subplots()
+    returned_ax = visualize_outbreaks(
+        sample_results, alerts=alerts, compartment_code="I", ax=ax
+    )
+    assert returned_ax is ax
+    # At least one shaded span patch and two vertical start markers
+    assert len(ax.patches) >= 1
+    assert len(ax.lines) >= 6
+    plt.close(fig)
+
+    fig2, ax2 = plt.subplots()
+    plt.sca(ax2)
+    visualize_results(sample_results, "I", alerts=alerts)
+    assert len(ax2.patches) >= 1
+    plt.close(fig2)

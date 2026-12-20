@@ -10,13 +10,18 @@ import pandas as pd
 from ..core.exceptions import DataValidationError, NotDataFrameError
 
 
-def validate_data(training_data: pd.DataFrame, mode: str = "cumulative") -> None:
+def validate_data(
+    training_data: pd.DataFrame,
+    mode: str = "cumulative",
+    coverage_based: bool = False,
+) -> None:
     """
     Validate that the input data is a pandas DataFrame with required columns.
 
     Args:
         training_data: The data to validate
         mode: Data mode - 'cumulative' or 'incidence'
+        coverage_based: Whether vaccination data represents coverage in [0, 1] or [0, 100]
 
     Raises:
         NotDataFrameError: If the data is not a pandas DataFrame
@@ -30,6 +35,24 @@ def validate_data(training_data: pd.DataFrame, mode: str = "cumulative") -> None
         validate_cumulative_data(training_data)
     elif mode == "incidence":
         validate_incidence_data(training_data)
+
+    if coverage_based:
+        validate_coverage_data(training_data)
+
+
+def validate_coverage_data(data: pd.DataFrame) -> None:
+    """Validate vaccination coverage columns when ``coverage_based=True``."""
+    if "V" not in data.columns and "coverage_actual" not in data.columns:
+        raise DataValidationError(
+            "coverage_based=True requires either 'V' or 'coverage_actual' column."
+        )
+    for col in ("V", "coverage_actual", "coverage_target"):
+        if col in data.columns:
+            series = data[col].dropna()
+            if (series < 0).any() or (series > 100.0).any():
+                raise DataValidationError(
+                    f"Coverage column '{col}' values must be in [0, 1] or [0, 100]."
+                )
 
 
 def validate_cumulative_data(data: pd.DataFrame) -> None:
