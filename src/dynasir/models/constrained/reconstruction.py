@@ -135,9 +135,7 @@ def reconstruct_latent_rates(
                     origin_weekday_D = factors
             work_raw[col] = np.cumsum(inc)
 
-    df = preprocess_data(
-        work_raw, window=window, frequency=frequency
-    ).copy()
+    df = preprocess_data(work_raw, window=window, frequency=frequency).copy()
     if len(df) <= lag + 1:
         raise ValueError(
             f"The smoothed series has {len(df)} rows; at least recovery_lag + 2 = "
@@ -172,9 +170,7 @@ def reconstruct_latent_rates(
                 (1.0 - w_rate) * r_imm[t_idx] + max(dr_back[t_idx + 1], 0.0), 0.0
             )
         df["R_immune"] = pd.Series(r_imm, index=df.index)
-        df["S"] = (
-            df["N"] - df["I"] - df["R_immune"] - df["D"]
-        ).clip(lower=1.0)
+        df["S"] = (df["N"] - df["I"] - df["R_immune"] - df["D"]).clip(lower=1.0)
     else:
         df["S"] = df["N"] - df["C"]
 

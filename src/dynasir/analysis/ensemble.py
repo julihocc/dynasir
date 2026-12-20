@@ -8,7 +8,9 @@ import numpy as np
 import pandas as pd
 
 
-def quantile_median_ensemble(component_quantiles: Sequence[pd.DataFrame]) -> pd.DataFrame:
+def quantile_median_ensemble(
+    component_quantiles: Sequence[pd.DataFrame],
+) -> pd.DataFrame:
     """Combine component predictive quantile frames by horizontal quantile-wise median.
 
     Each element of ``component_quantiles`` must share the same ``DatetimeIndex``

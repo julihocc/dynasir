@@ -207,9 +207,7 @@ def forecast_latent_point(proc: LatentProcess, steps: int) -> np.ndarray:
         )
         out[:, var_pos[0]] = pred
     elif proc.var_path == "damped_bvar":
-        sim0 = simulate_latent_paths(
-            proc, steps=steps, n_paths=1, rng=None
-        )[0]
+        sim0 = simulate_latent_paths(proc, steps=steps, n_paths=1, rng=None)[0]
         out[:, var_pos] = sim0[:, var_pos]
     return out
 
@@ -318,9 +316,7 @@ def companion_spectral_radius(coefs: np.ndarray) -> float:
     return float(np.max(np.abs(eigs))) if eigs.size else 0.0
 
 
-def enforce_spectral_radius(
-    coefs: np.ndarray, max_radius: float = 0.92
-) -> np.ndarray:
+def enforce_spectral_radius(coefs: np.ndarray, max_radius: float = 0.92) -> np.ndarray:
     """Damp lag blocks geometrically if companion spectral radius exceeds ``max_radius``."""
     arr = np.asarray(coefs, dtype=float).copy()
     if arr.size == 0:
@@ -446,9 +442,13 @@ def fit_damped_latent_process(
     exog_ar1 = 0.0
     exog_last = 0.0
     if exog is not None and not exog.empty:
-        aligned = exog.reindex(fit_frame.index).ffill().fillna(0.0).to_numpy(dtype=float)
+        aligned = (
+            exog.reindex(fit_frame.index).ffill().fillna(0.0).to_numpy(dtype=float)
+        )
         if np.std(aligned) >= 1e-8:
-            clamped, _ = causal_hampel_filter(aligned, window=min(7, max(3, n_rows // 10)))
+            clamped, _ = causal_hampel_filter(
+                aligned, window=min(7, max(3, n_rows // 10))
+            )
             exog_mean = float(np.mean(clamped))
             exog_std = max(float(np.std(clamped, ddof=1)), 1e-6)
             exog_std_series = (clamped - exog_mean) / exog_std
@@ -457,7 +457,9 @@ def fit_damped_latent_process(
                 x0 = exog_std_series[:-1]
                 x1 = exog_std_series[1:]
                 denom_x = float(np.dot(x0, x0)) + 1.0
-                exog_ar1 = float(np.clip(np.dot(x0, x1) / denom_x, 0.0, cfg.exog_ar1_damping))
+                exog_ar1 = float(
+                    np.clip(np.dot(x0, x1) / denom_x, 0.0, cfg.exog_ar1_damping)
+                )
             use_exog = True
 
     n_eff = n_rows - p
@@ -499,12 +501,10 @@ def fit_damped_latent_process(
                         * float(sigma_eq[eq])
                         / (decay * float(sigma_eq[j]))
                     )
-                prior_prec[idx] = 1.0 / max(sd_prior ** 2, 1e-10)
+                prior_prec[idx] = 1.0 / max(sd_prior**2, 1e-10)
         if use_exog:
             # Exogenous covariate enters primarily the transmission equation
-            prior_prec[-1] = (
-                float(cfg.exog_l2_penalty) if eq == alpha_idx else 1e6
-            )
+            prior_prec[-1] = float(cfg.exog_l2_penalty) if eq == alpha_idx else 1e6
         lhs = xtwx + np.diag(prior_prec)
         rhs = wx.T @ y_mat[:, eq] + prior_prec * prior_mean
         sol = np.linalg.solve(lhs, rhs)

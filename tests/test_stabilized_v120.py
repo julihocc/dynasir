@@ -39,7 +39,11 @@ def _synthetic_cumulative(n_days: int = 120, freq: str = "D") -> pd.DataFrame:
         inc = inc * mult
     d_inc = 0.015 * inc
     return pd.DataFrame(
-        {"C": np.cumsum(inc), "D": np.cumsum(d_inc), "N": np.full(n_days, 10_000_000.0)},
+        {
+            "C": np.cumsum(inc),
+            "D": np.cumsum(d_inc),
+            "N": np.full(n_days, 10_000_000.0),
+        },
         index=idx,
     )
 
@@ -85,7 +89,9 @@ def test_erlang_kernel_and_waning_conservation() -> None:
         death_kernel=tuple(make_erlang_kernel(18.0, 4).tolist()),
         waning_rate=0.002,
     )
-    st1, fit_df = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14, stage1_config=cfg)
+    st1, fit_df = reconstruct_latent_rates(
+        raw, window=7, frequency="D", recovery_lag=14, stage1_config=cfg
+    )
     assert "R_immune" in st1.columns
     assert "I_death" in st1.columns
     assert not fit_df.empty
@@ -94,10 +100,14 @@ def test_erlang_kernel_and_waning_conservation() -> None:
 
 def test_damped_bvar_spectral_radius_and_varx() -> None:
     raw = _synthetic_cumulative(110, freq="D")
-    st1, fit_df = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14)
+    st1, fit_df = reconstruct_latent_rates(
+        raw, window=7, frequency="D", recovery_lag=14
+    )
     exog = pd.Series(np.sin(np.arange(len(raw)) / 7.0), index=raw.index)
     cfg = Stage2Config(mode="damped_bvar", max_spectral_radius=0.90)
-    proc = fit_damped_latent_process(fit_df, max_lag=3, stage1=st1, config=cfg, exog=exog)
+    proc = fit_damped_latent_process(
+        fit_df, max_lag=3, stage1=st1, config=cfg, exog=exog
+    )
     assert proc.var_path == "damped_bvar"
     assert companion_spectral_radius(proc.coefs) <= 0.90 + 1e-8
     assert proc.exog_coefs is not None
@@ -105,7 +115,9 @@ def test_damped_bvar_spectral_radius_and_varx() -> None:
 
 def test_stabilized_model_zero_noise_parity_and_3layer_simulation() -> None:
     raw = _synthetic_cumulative(110, freq="D")
-    m = ConstrainedSIRDModel.stabilized(raw, window=7, frequency="D", recovery_lag=14, max_lag=2).fit()
+    m = ConstrainedSIRDModel.stabilized(
+        raw, window=7, frequency="D", recovery_lag=14, max_lag=2
+    ).fit()
     pt = m.forecast(7)
     paths = m.simulate(7, n_paths=50, seed=42)
     assert paths.new_cases.shape == (50, 7)
@@ -116,7 +128,15 @@ def test_stabilized_model_zero_noise_parity_and_3layer_simulation() -> None:
 def test_weighted_conformal_and_pid_causality() -> None:
     w_q = weighted_conformal_quantile([0.1, 0.2, 0.3, 0.4, 0.5], np.ones(5), alpha=0.2)
     assert np.isfinite(w_q)
-    lo_w, hi_w = weighted_cqr_interval(10.0, 20.0, [9, 10, 11, 12, 10], [20, 22, 19, 25, 21], [10, 15, 18, 12, 14], np.ones(5), alpha=0.2)
+    lo_w, hi_w = weighted_cqr_interval(
+        10.0,
+        20.0,
+        [9, 10, 11, 12, 10],
+        [20, 22, 19, 25, 21],
+        [10, 15, 18, 12, 14],
+        np.ones(5),
+        alpha=0.2,
+    )
     assert lo_w <= hi_w
 
     n = 30
@@ -144,7 +164,9 @@ def test_quantile_median_ensemble_monotonicity() -> None:
     ens = quantile_median_ensemble([d1, d2, d3])
     assert ens.shape == (4, 3)
     assert np.all(ens[0.025] <= ens[0.5]) and np.all(ens[0.5] <= ens[0.975])
-    pt_ens = point_median_ensemble([np.array([10, 20]), np.array([12, 24]), np.array([8, 18])])
+    pt_ens = point_median_ensemble(
+        [np.array([10, 20]), np.array([12, 24]), np.array([8, 18])]
+    )
     np.testing.assert_array_equal(pt_ens, np.array([10.0, 20.0]))
 
 
@@ -153,7 +175,9 @@ def test_hierarchical_mlvar_bottom_up() -> None:
         "A": _synthetic_cumulative(40, freq="W-SUN"),
         "B": _synthetic_cumulative(40, freq="W-SUN"),
     }
-    hlv = HierarchicalLatentVAR(panel, window=1, frequency="W-SUN", recovery_lag=2, max_lag=2).fit()
+    hlv = HierarchicalLatentVAR(
+        panel, window=1, frequency="W-SUN", recovery_lag=2, max_lag=2
+    ).fit()
     p_fc = hlv.forecast_panel(4)
     bu = hlv.forecast_bottom_up_global(4)
     assert set(p_fc.keys()) == {"A", "B"}
@@ -215,16 +239,29 @@ def test_death_kernel_denominator_consistency_and_constant_mode() -> None:
 
 def test_default_stage1_config_matches_v110_bit_for_bit() -> None:
     raw = _synthetic_cumulative(110, freq="D")
-    st_none, fit_none = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14, stage1_config=None)
-    st_def, fit_def = reconstruct_latent_rates(raw, window=7, frequency="D", recovery_lag=14, stage1_config=Stage1Config())
+    st_none, fit_none = reconstruct_latent_rates(
+        raw, window=7, frequency="D", recovery_lag=14, stage1_config=None
+    )
+    st_def, fit_def = reconstruct_latent_rates(
+        raw, window=7, frequency="D", recovery_lag=14, stage1_config=Stage1Config()
+    )
     pd.testing.assert_frame_equal(st_none, st_def, check_exact=True)
     pd.testing.assert_frame_equal(fit_none, fit_def, check_exact=True)
 
-    m_none = ConstrainedSIRDModel(raw, window=7, frequency="D", recovery_lag=14, max_lag=2).fit()
-    m_def = ConstrainedSIRDModel(
-        raw, window=7, frequency="D", recovery_lag=14, max_lag=2, stage1_config=Stage1Config()
+    m_none = ConstrainedSIRDModel(
+        raw, window=7, frequency="D", recovery_lag=14, max_lag=2
     ).fit()
-    pd.testing.assert_frame_equal(m_none.forecast(7), m_def.forecast(7), check_exact=True)
+    m_def = ConstrainedSIRDModel(
+        raw,
+        window=7,
+        frequency="D",
+        recovery_lag=14,
+        max_lag=2,
+        stage1_config=Stage1Config(),
+    ).fit()
+    pd.testing.assert_frame_equal(
+        m_none.forecast(7), m_def.forecast(7), check_exact=True
+    )
     p_none = m_none.simulate(7, n_paths=20, seed=11)
     p_def = m_def.simulate(7, n_paths=20, seed=11)
     np.testing.assert_array_equal(p_none.new_cases, p_def.new_cases)

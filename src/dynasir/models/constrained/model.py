@@ -24,8 +24,9 @@ data after the origin.
 from __future__ import annotations
 
 import dataclasses
+import logging
 import warnings
-from typing import Any, Dict, Optional, Sequence, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -44,6 +45,8 @@ from .latent import (
 from .observation import Stage1Config, make_erlang_kernel, reseasonalize_daily_forecast
 from .reconstruction import reconstruct_latent_rates
 from .transforms import latent_to_rates
+
+_LOGGER = logging.getLogger(__name__)
 
 # Largest relative difference allowed between the zero-noise Monte Carlo path
 # and the point forecast.
@@ -402,11 +405,11 @@ class ConstrainedSIRDModel:
             "waning_rate": float(self.stage1_config.waning_rate),
             "death_kernel": dk,
             "recent_new_cases": recent_cases,
-            "death_kernel_scale": float(
-                self.stage1.attrs.get("death_kernel_scale", 1.0)
-            )
-            if self.stage1 is not None
-            else 1.0,
+            "death_kernel_scale": (
+                float(self.stage1.attrs.get("death_kernel_scale", 1.0))
+                if self.stage1 is not None
+                else 1.0
+            ),
         }
 
     def forecast(self, steps: int, reseasonalize: bool = True) -> pd.DataFrame:
@@ -466,7 +469,9 @@ class ConstrainedSIRDModel:
         out = []
         for raw_col, sm_col in (("C", "C"), ("D", "D")):
             raw_vals = self.raw_data[raw_col].to_numpy(dtype=float)
-            raw_inc = np.maximum(np.diff(np.concatenate([[raw_vals[0]], raw_vals])), 0.0)
+            raw_inc = np.maximum(
+                np.diff(np.concatenate([[raw_vals[0]], raw_vals])), 0.0
+            )
             sm_vals = self.stage1[sm_col].to_numpy(dtype=float)
             sm_inc = np.maximum(np.diff(np.concatenate([[sm_vals[0]], sm_vals])), 0.0)
             m = min(len(raw_inc), len(sm_inc))
@@ -476,7 +481,7 @@ class ConstrainedSIRDModel:
             r_tail = raw_inc[-m:]
             s_tail = np.maximum(sm_inc[-m:], 1.0)
             excess = np.maximum((r_tail - s_tail) ** 2 - s_tail, 0.0)
-            mean_sq = float(np.mean(s_tail ** 2))
+            mean_sq = float(np.mean(s_tail**2))
             mean_ex = float(np.mean(excess))
             phi = mean_sq / mean_ex if mean_ex > 1e-6 else 1e4
             out.append(float(np.clip(phi, min_disp, 1e4)))
@@ -555,7 +560,9 @@ class ConstrainedSIRDModel:
                     for t_i in range(p, n_fit):
                         mean_i = proc.intercept.copy()
                         for lag_i in range(1, p + 1):
-                            mean_i = mean_i + pseudo[t_i - lag_i] @ proc.coefs[lag_i - 1].T
+                            mean_i = (
+                                mean_i + pseudo[t_i - lag_i] @ proc.coefs[lag_i - 1].T
+                            )
                         pseudo[t_i] = mean_i + res_pool[draw_idx[t_i - p]]
                     pseudo_df = self.fit_frame.copy()
                     for j_idx, col_name in enumerate(proc.varying_cols):
@@ -570,8 +577,10 @@ class ConstrainedSIRDModel:
                                 exog=self.exog,
                             )
                         )
-                    except Exception:
-                        pass
+                    except (ValueError, np.linalg.LinAlgError) as exc:
+                        _LOGGER.debug(
+                            "Skipping infeasible bootstrap replicate: %s", exc
+                        )
 
             if k > 0:
                 res_pool = proc.std_residuals
@@ -587,16 +596,19 @@ class ConstrainedSIRDModel:
                     for h in range(steps):
                         mean_h = bp.intercept.copy()
                         for lag_i in range(1, bp.k_ar + 1):
-                            mean_h = mean_h + hist[bp.k_ar - lag_i] @ bp.coefs[lag_i - 1].T
+                            mean_h = (
+                                mean_h + hist[bp.k_ar - lag_i] @ bp.coefs[lag_i - 1].T
+                            )
                         if bp.exog_coefs is not None:
                             mean_h = mean_h + bp.exog_coefs * exog_v
                             exog_v = float(bp.exog_ar1) * exog_v
                         if use_emp:
                             innov = res_pool[int(generator.integers(0, len(res_pool)))]
                         else:
-                            innov = generator.standard_normal(k) @ np.linalg.cholesky(
-                                bp.sigma_u + 1e-10 * np.eye(k)
-                            ).T
+                            innov = (
+                                generator.standard_normal(k)
+                                @ np.linalg.cholesky(bp.sigma_u + 1e-10 * np.eye(k)).T
+                            )
                         y_new = mean_h + innov
                         z[j, h, var_pos] = y_new
                         if bp.k_ar > 0:
@@ -611,12 +623,20 @@ class ConstrainedSIRDModel:
                 for z_q in q_grid:
                     if abs(z_q) < 1e-9:
                         continue
-                    lag_q = max(1, int(round(self.recovery_lag * (1.0 + u_cfg.delay_rel_sd * z_q))))
+                    lag_q = max(
+                        1,
+                        int(
+                            round(self.recovery_lag * (1.0 + u_cfg.delay_rel_sd * z_q))
+                        ),
+                    )
                     if len(self.raw_data) <= lag_q + 2:
                         continue
                     try:
                         s1_cfg_q = self.stage1_config
-                        if s1_cfg_q is not None and s1_cfg_q.recovery_kernel is not None:
+                        if (
+                            s1_cfg_q is not None
+                            and s1_cfg_q.recovery_kernel is not None
+                        ):
                             s1_cfg_q = dataclasses.replace(
                                 s1_cfg_q,
                                 recovery_kernel=tuple(
@@ -633,6 +653,11 @@ class ConstrainedSIRDModel:
                         r_q = st_q.iloc[-1]
                         if float(r_q["I"]) > 0.0:
                             kw_q = dict(int_kwargs)
+                            dk = (
+                                self.stage1_config.death_kernel
+                                if self.stage1_config is not None
+                                else None
+                            )
                             if dk is not None:
                                 c_q = st_q["C"].to_numpy(dtype=float)
                                 dc_q = np.empty_like(c_q)
@@ -643,8 +668,10 @@ class ConstrainedSIRDModel:
                                     st_q.attrs.get("death_kernel_scale", 1.0)
                                 )
                             row0_pool.append((r_q, kw_q))
-                    except Exception:
-                        pass
+                    except (ValueError, np.linalg.LinAlgError) as exc:
+                        _LOGGER.debug(
+                            "Skipping infeasible bootstrap replicate: %s", exc
+                        )
 
             traj = {
                 key: np.empty((int(n_paths), steps), dtype=float)

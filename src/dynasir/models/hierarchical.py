@@ -146,7 +146,9 @@ class HierarchicalLatentVAR:
 
         # Build pooled weighted design matrices
         x_list, y_list, w_list = [], [], []
-        entity_xyw: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+        entity_xyw: Dict[
+            str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         for name, fit_df in fit_map.items():
             vals = fit_df[list(varying)].to_numpy(dtype=float)
             z_bar = np.array([anchors[name][c] for c in varying], dtype=float)
@@ -192,7 +194,7 @@ class HierarchicalLatentVAR:
                             * float(sigma_eq[eq])
                             / (decay * float(sigma_eq[j]))
                         )
-                    prior_prec[idx] = 1.0 / max(sd_p ** 2, 1e-10)
+                    prior_prec[idx] = 1.0 / max(sd_p**2, 1e-10)
             sol = np.linalg.solve(
                 xtwx_pool + np.diag(prior_prec),
                 wx_pool.T @ y_pool[:, eq] + prior_prec * prior_mean,
@@ -209,7 +211,9 @@ class HierarchicalLatentVAR:
         # Empirical-Bayes shrunk country random effects
         for name, (x_c, y_c, w_c, vals, z_bar) in entity_xyw.items():
             fit_df = fit_map[name]
-            const_vals = {c: float(fit_df[c].iloc[-1]) for c in cols if c not in varying}
+            const_vals = {
+                c: float(fit_df[c].iloc[-1]) for c in cols if c not in varying
+            }
             wx_c = x_c * w_c[:, None]
             lhs_c = wx_c.T @ x_c + self.random_effect_l2 * np.eye(p * k)
             y_pred_fixed = x_c @ fixed_flat.T
@@ -270,7 +274,11 @@ class HierarchicalLatentVAR:
                 dc_back[0] = max(c_arr[0], 0.0)
                 dc_back[1:] = np.maximum(np.diff(c_arr), 0.0)
                 recent_cases = dc_back[-len(dk) :]
-            r_imm0 = float(row0["R_immune"]) if "R_immune" in row0.index else float(row0["R"])
+            r_imm0 = (
+                float(row0["R_immune"])
+                if "R_immune" in row0.index
+                else float(row0["R"])
+            )
             s_pt, i_pt, r_pt, d_pt = simulate_sird_guarded(
                 float(row0["S"]),
                 float(row0["I"]),

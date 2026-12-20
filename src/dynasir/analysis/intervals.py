@@ -302,7 +302,9 @@ def conformal_pid_calibrate(
     hi_arr = _no_nan("pred_upper", pred_upper).reshape(-1)
     y_arr = _no_nan("obs", obs).reshape(-1)
     n_obs = len(y_arr)
-    if not (len(lo_arr) == len(hi_arr) == len(origin_dates) == len(target_dates) == n_obs):
+    if not (
+        len(lo_arr) == len(hi_arr) == len(origin_dates) == len(target_dates) == n_obs
+    ):
         raise ValueError("All Conformal PID inputs must have equal length")
 
     orig_ts = pd.DatetimeIndex(pd.to_datetime(list(origin_dates)))
@@ -330,7 +332,9 @@ def conformal_pid_calibrate(
                 err_hist[j] = miss
                 diff_err = miss - float(alpha)
                 p_state += float(lr) * diff_err
-                cum_err = float(np.clip(cum_err + diff_err, -integral_cap, integral_cap))
+                cum_err = float(
+                    np.clip(cum_err + diff_err, -integral_cap, integral_cap)
+                )
 
         avail = np.where(resolved[:k])[0]
         if len(avail) >= min_calib:
